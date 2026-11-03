@@ -104,8 +104,13 @@ function apiKey() {
   return key;
 }
 
-// 사용 가능한 모델 중 가장 최신의 정식 Flash 모델을 고른다 (무료 등급에서 쓰기 좋음)
-async function detectModel(key) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MODEL_LIST_TTL = 7 * DAY;
+const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+
+// 쓸 수 있는 Flash 계열 모델을 좋은 순서대로 고른다.
+// 한 모델이 붐비거나 무료 한도에 걸리면 다음 모델로 넘어가기 위한 후보 목록이다.
+async function detectModels(key) {
   const res = await fetch(`${API}/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -115,27 +120,30 @@ async function detectModel(key) {
   const candidates = models
     .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
     .map((m) => m.name.replace(/^models\//, ''))
-    .filter((n) => /^gemini-[\d.]+-flash/.test(n) && !/lite|tts|image|audio|live|thinking|exp/.test(n));
+    .filter((n) => /^gemini-[\d.]+-flash/.test(n) && !/tts|image|audio|live|thinking|exp/.test(n));
   const version = (n) => parseFloat(n.match(/^gemini-([\d.]+)/)[1]);
-  // 같은 조건이면 정식 버전을 미리보기(preview)보다 우선 (미리보기는 예고 없이 사라질 수 있음)
-  const rank = (n) => version(n) * 10 - (/preview/.test(n) ? 6 : 0) - (/\d{3,}$/.test(n) ? 1 : 0);
+  // 일반 Flash를 Lite보다, 정식 버전을 미리보기(preview)보다 우선 (미리보기는 예고 없이 사라질 수 있음)
+  const rank = (n) => version(n) * 10 - (/lite/.test(n) ? 100 : 0) - (/preview/.test(n) ? 6 : 0) - (/\d{3,}$/.test(n) ? 1 : 0);
   candidates.sort((a, b) => rank(b) - rank(a));
-  return candidates[0] || 'gemini-2.5-flash';
+  const list = candidates.length ? candidates.slice(0, 6) : FALLBACK_MODELS;
+  localStorage.setItem('models', JSON.stringify({ at: Date.now(), list }));
+  return list;
 }
 
-async function currentModel(key) {
-  let model = localStorage.getItem('model');
-  if (!model) {
-    model = await detectModel(key);
-    localStorage.setItem('model', model);
-  }
-  return model;
+// 시도할 모델 순서: 직접 지정한 모델 → 마지막으로 성공한 모델 → 나머지 후보
+async function modelOrder(key) {
+  let cached = null;
+  try { cached = JSON.parse(localStorage.getItem('models')); } catch { /* 없으면 새로 조회 */ }
+  let list = cached && Date.now() - cached.at < MODEL_LIST_TTL ? cached.list : null;
+  if (!list) list = await detectModels(key).catch(() => FALLBACK_MODELS);
+  // 예비 모델로 넘어갔던 기록은 1시간만 유지하고, 그 뒤엔 다시 가장 좋은 모델부터 시도
+  const recent = Date.now() - Number(localStorage.getItem('modelAt') || 0) < 60 * 60 * 1000;
+  const first = localStorage.getItem('modelManual') || recent ? localStorage.getItem('model') : null;
+  return [...new Set([first, ...list].filter(Boolean))];
 }
 
-async function askGemini(parts, retried = false) {
-  const key = apiKey();
-  const model = await currentModel(key);
-  const res = await fetch(`${API}/models/${model}:generateContent`, {
+function callModel(key, model, parts) {
+  return fetch(`${API}/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
     body: JSON.stringify({
@@ -147,24 +155,48 @@ async function askGemini(parts, retried = false) {
       },
     }),
   });
+}
 
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    // 모델이 없어졌으면 자동 선택을 다시 해서 한 번 더 시도
-    if (res.status === 404 && !retried && !localStorage.getItem('modelManual')) {
-      localStorage.removeItem('model');
-      return askGemini(parts, true);
+async function askGemini(parts, onRetry = () => {}) {
+  const key = apiKey();
+  const models = await modelOrder(key);
+  let last = null;
+
+  for (const [i, model] of models.entries()) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (i || attempt) onRetry(`서버가 붐벼서 다시 시도하는 중… (${i + 1}/${models.length})`);
+      let res;
+      try {
+        res = await callModel(key, model, parts);
+      } catch {
+        throw new Error('인터넷 연결을 확인해 주세요.');
+      }
+
+      if (res.ok) {
+        const data = await res.json();
+        const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+        if (!text) { last = { status: 0, msg: 'AI 응답이 비어 있어요.' }; break; }
+        if (!localStorage.getItem('modelManual')) {   // 당분간은 이 모델부터
+          localStorage.setItem('model', model);
+          localStorage.setItem('modelAt', String(Date.now()));
+        }
+        const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+        return (parsed.words || []).filter((w) => w.word && w.word.trim());
+      }
+
+      const err = await res.json().catch(() => ({}));
+      const msg = err.error?.message || '';
+      if (res.status === 400 && /API key/i.test(msg)) throw new Error('API 키가 올바르지 않아요. 설정에서 확인해 주세요.');
+      last = { status: res.status, msg };
+      // 일시적인 혼잡(503/500)은 잠깐 쉬고 같은 모델로 한 번 더, 나머지(429 한도 초과, 404 등)는 바로 다음 모델로
+      if ((res.status === 503 || res.status === 500) && attempt === 0) { await sleep(2500); continue; }
+      break;
     }
-    if (res.status === 429) throw new Error('무료 사용량 한도에 걸렸어요. 1~2분 뒤에 다시 시도해 주세요.');
-    if (res.status === 400 && /API key/i.test(err.error?.message || '')) throw new Error('API 키가 올바르지 않아요. 설정에서 확인해 주세요.');
-    throw new Error(err.error?.message || `요청 실패 (${res.status})`);
   }
 
-  const data = await res.json();
-  const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
-  if (!text) throw new Error('AI 응답이 비어 있어요. 다시 시도해 주세요.');
-  const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
-  return (parsed.words || []).filter((w) => w.word && w.word.trim());
+  if (last?.status === 429) throw new Error('모든 모델이 무료 사용량 한도에 걸렸어요. 1~2분 뒤(하루 한도라면 내일) 다시 시도해 주세요.');
+  if (last?.status === 503 || last?.status === 500) throw new Error('지금 구글 서버가 전부 붐벼요. 1~2분 뒤 다시 시도해 주세요.');
+  throw new Error(last?.msg || '요청에 실패했어요. 다시 시도해 주세요.');
 }
 
 // 사진을 적당한 크기의 JPEG로 줄여서 base64로 변환 (전송 속도·사용량 절약)
@@ -454,7 +486,7 @@ async function handlePhoto(file) {
     const words = await askGemini([
       { inlineData: { mimeType: 'image/jpeg', data } },
       { text: PROMPT_PHOTO },
-    ]);
+    ], (msg) => setStatus(msg));
     if (!words.length) return setStatus('사진에서 영어 단어를 찾지 못했어요. 더 밝고 가까이 찍어 보세요.', true);
     setStatus('');
     openReview(words);
@@ -475,7 +507,7 @@ $('#btn-ai').addEventListener('click', async () => {
   setStatus('뜻과 예문을 만드는 중…');
   $('#btn-ai').disabled = true;
   try {
-    const result = await askGemini([{ text: promptText(words) }]);
+    const result = await askGemini([{ text: promptText(words) }], (msg) => setStatus(msg));
     setStatus('');
     openReview(result);
   } catch (err) {
@@ -601,12 +633,12 @@ $('#btn-key-save').addEventListener('click', async () => {
   if (!key) { status.textContent = '키를 입력해 주세요.'; return; }
   status.textContent = '연결 확인 중…';
   try {
-    const model = manual || await detectModel(key);
-    if (manual) await detectModel(key);   // 키가 유효한지만 확인
+    const list = await detectModels(key);   // 키 확인 + 예비 모델 목록 갱신
+    const model = manual || list[0];
     localStorage.setItem('apiKey', key);
     localStorage.setItem('model', model);
     if (manual) localStorage.setItem('modelManual', '1'); else localStorage.removeItem('modelManual');
-    status.textContent = `✅ 연결됐어요. 사용 모델: ${model}`;
+    status.textContent = `✅ 연결됐어요. 사용 모델: ${model} (붐빌 때 예비 모델 ${[...new Set([model, ...list])].length - 1}개로 자동 전환)`;
   } catch (err) {
     status.textContent = '❌ ' + err.message;
   }
