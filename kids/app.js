@@ -969,17 +969,28 @@ $('#btn-review-save').addEventListener('click', async () => {
 
 /* ───── 단어 목록 ───── */
 
+const fmtDate = (t) => new Date(t).toLocaleDateString('ko-KR', { month: 'long', day: 'numeric' });
+const LIST_SORTS = {
+  new: (a, b) => b.createdAt - a.createdAt,
+  alpha: (a, b) => norm(a.word).localeCompare(norm(b.word)),
+  wrong: (a, b) => b.wrong - a.wrong || a.box - b.box,
+  weak: (a, b) => a.box - b.box || b.wrong - a.wrong,
+};
+
 async function renderList() {
   const words = await DB.all();
   const q = norm($('#search').value);
   const list = (q ? words.filter((w) => norm(w.word).includes(q) || w.meaning.includes(q)) : words)
-    .sort((a, b) => b.createdAt - a.createdAt);
+    .sort(LIST_SORTS[$('#sort').value] || LIST_SORTS.new);
   $('#list-count').textContent = q ? `${list.length}개 찾음 (전체 ${words.length}개)` : `전체 ${words.length}개`;
   $('#word-list').innerHTML = list.map((w) => `
     <li data-id="${w.id}">
       <span class="l-pic">${esc(w.emoji || '·')}</span>
-      <span class="l-word"><b>${esc(w.word)}</b> <span class="muted">${esc(w.meaning)}</span>
-        <small>${w.box}단계 · 맞힘 ${w.correct} · 틀림 ${w.wrong}</small></span>
+      <span class="l-word">
+        <span class="l-head"><b>${esc(w.word)}</b> <span class="muted">${esc(w.meaning)}</span>
+          ${w.wrong ? `<span class="badge bad">✗${w.wrong}</span>` : ''}<span class="badge">${w.box}단계</span></span>
+        <small>맞힘 ${w.correct} · 틀림 ${w.wrong} · ${w.lastReviewed ? '다음 복습 ' + (w.due <= Date.now() ? '지금' : fmtDate(w.due)) : '아직 안 배움'}</small>
+      </span>
       <button class="btn-icon" data-act="speak" aria-label="듣기">🔊</button>
       <button class="btn-icon" data-act="edit" aria-label="수정">✏️</button>
       <button class="btn-icon" data-act="delete" aria-label="삭제">🗑️</button>
@@ -987,6 +998,7 @@ async function renderList() {
 }
 
 $('#search').addEventListener('input', renderList);
+$('#sort').addEventListener('change', renderList);
 
 $('#word-list').addEventListener('click', async (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;

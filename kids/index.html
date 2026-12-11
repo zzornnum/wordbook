@@ -73,7 +73,15 @@
     </section>
 
     <section id="tab-list" class="p-tab" hidden>
-      <input id="search" type="search" placeholder="단어 또는 뜻 검색">
+      <div class="list-tools">
+        <input id="search" type="search" placeholder="단어 또는 뜻 검색">
+        <select id="sort" aria-label="정렬">
+          <option value="new">최신순</option>
+          <option value="alpha">알파벳순</option>
+          <option value="wrong">많이 틀린 순</option>
+          <option value="weak">덜 외운 순</option>
+        </select>
+      </div>
       <p id="list-count" class="muted"></p>
       <ul id="word-list" class="p-list"></ul>
     </section>

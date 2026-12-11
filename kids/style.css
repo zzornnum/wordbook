@@ -537,4 +537,12 @@ button { font: inherit; color: inherit; cursor: pointer; touch-action: manipulat
 .l-pic { font-size: 1.9rem; width: 2.4rem; text-align: center; }
 .l-word { flex: 1; min-width: 0; }
 .l-word small { display: block; color: var(--muted); }
+.l-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.l-head .badge { font-size: .78rem; padding: 1px 8px; }
+.list-tools { display: flex; gap: 8px; }
+.list-tools input { flex: 1; min-width: 0; }
+#parent select {
+  font: inherit; font-size: 1rem; padding: 10px 12px; border-radius: 12px;
+  border: 2px solid var(--line); background: var(--card); color: inherit;
+}
 #stats b { color: var(--sky-d); }
