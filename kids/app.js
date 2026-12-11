@@ -1011,7 +1011,7 @@ $('#word-list').addEventListener('click', async (e) => {
 async function renderSettings() {
   $('#kid-name').value = LS.get('name') || '';
   $('#api-key').value = LS.get('apiKey') || '';
-  $('#sheet-url').value = LS.get('sheetUrl') || '';
+  $('#sheet-url').value = sheetLink();
   if (!syncing) $('#sheet-status').textContent = sheetStatusText();
   const words = await DB.all();
   const mastered = words.filter((w) => w.box === MAX_BOX).length;
@@ -1055,6 +1055,9 @@ $('#btn-key-save').addEventListener('click', async () => {
 /* ───── 구글 시트 동기화 (시트 → 앱, 한 방향) ───── */
 
 const SHEET_AUTO_GAP = 30 * 60 * 1000; // 앱을 열 때 자동 동기화는 30분에 한 번까지
+// 기본으로 연결되는 시트 (부모 구글 드라이브의 '아이 영어 단어장'). 설정에서 다른 링크로 바꾸거나 비워서 끌 수 있다.
+const DEFAULT_SHEET = 'https://docs.google.com/spreadsheets/d/1hpjAaLwdWS05XTxIkjDftSPM0VjA7AoC_j6GBGe3fKY/edit';
+const sheetLink = () => LS.get('sheetUrl') ?? DEFAULT_SHEET;
 
 // 시트 링크 → CSV 주소. 일반 편집 링크(/d/ID/edit#gid=..)와 '웹에 게시' CSV 링크 둘 다 받는다.
 function sheetCsvUrl(link) {
@@ -1110,7 +1113,7 @@ async function fetchSheetWords(link) {
 let syncing = false;
 
 async function syncSheet({ silent = false } = {}) {
-  const link = LS.get('sheetUrl');
+  const link = sheetLink();
   if (!link || syncing) return null;
   syncing = true;
   try {
@@ -1179,7 +1182,7 @@ function sheetStatusText() {
 
 $('#btn-sheet-save').addEventListener('click', () => {
   const link = $('#sheet-url').value.trim();
-  if (!link) { LS.del('sheetUrl'); LS.del('sheetMsg'); $('#sheet-status').textContent = '연동을 껐어요.'; return; }
+  if (!link) { LS.set('sheetUrl', ''); LS.del('sheetMsg'); $('#sheet-status').textContent = '연동을 껐어요.'; return; }
   if (!sheetCsvUrl(link)) { $('#sheet-status').textContent = '❌ 구글 시트 링크가 아닌 것 같아요.'; return; }
   LS.set('sheetUrl', link);
   $('#sheet-status').textContent = '저장했어요. "지금 가져오기"를 눌러 보세요.';
@@ -1187,11 +1190,11 @@ $('#btn-sheet-save').addEventListener('click', () => {
 
 $('#btn-sheet-sync').addEventListener('click', async () => {
   const link = $('#sheet-url').value.trim();
-  if (link && link !== LS.get('sheetUrl')) {
+  if (link && link !== sheetLink()) {
     if (!sheetCsvUrl(link)) { $('#sheet-status').textContent = '❌ 구글 시트 링크가 아닌 것 같아요.'; return; }
     LS.set('sheetUrl', link);
   }
-  if (!LS.get('sheetUrl')) { $('#sheet-status').textContent = '시트 링크를 먼저 넣어 주세요.'; return; }
+  if (!sheetLink()) { $('#sheet-status').textContent = '시트 링크를 먼저 넣어 주세요.'; return; }
   const btn = $('#btn-sheet-sync');
   btn.disabled = true;
   $('#sheet-status').textContent = '시트에서 단어를 가져오는 중…';
@@ -1207,7 +1210,7 @@ $('#btn-sheet-sync').addEventListener('click', async () => {
 });
 
 async function autoSyncSheet() {
-  if (!LS.get('sheetUrl') || !navigator.onLine) return;
+  if (!sheetLink() || !navigator.onLine) return;
   if (Date.now() - Number(LS.get('sheetAt') || 0) < SHEET_AUTO_GAP) return;
   const r = await syncSheet({ silent: true });
   if (r?.added && !kid.hidden && $('.hello')) renderHome(); // 첫 화면이면 새 단어 반영

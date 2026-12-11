@@ -1,6 +1,6 @@
 // 오프라인에서도 열리도록 앱 파일을 저장해 둔다.
 // 앱 파일: 네트워크 우선 (온라인이면 항상 최신), 글꼴: 한 번 받으면 저장본 사용.
-const CACHE = 'wordbook-kids-v2';
+const CACHE = 'wordbook-kids-v3';
 const FONT_CACHE = 'wordbook-kids-fonts';
 const ASSETS = ['./', 'index.html', 'style.css', 'app.js', 'packs.js', 'manifest.json', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
