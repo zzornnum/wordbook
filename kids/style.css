@@ -493,7 +493,7 @@ button { font: inherit; color: inherit; cursor: pointer; touch-action: manipulat
 .btn:disabled { opacity: .5; }
 .btn-icon { border: 0; background: none; font-size: 1.25rem; padding: 6px; }
 
-#parent input[type=text], #parent input[type=password], #parent input[type=search], #parent textarea {
+#parent input[type=text], #parent input[type=password], #parent input[type=search], #parent input[type=url], #parent textarea {
   width: 100%;
   font: inherit;
   padding: 10px 12px;

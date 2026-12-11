@@ -1011,6 +1011,8 @@ $('#word-list').addEventListener('click', async (e) => {
 async function renderSettings() {
   $('#kid-name').value = LS.get('name') || '';
   $('#api-key').value = LS.get('apiKey') || '';
+  $('#sheet-url').value = LS.get('sheetUrl') || '';
+  if (!syncing) $('#sheet-status').textContent = sheetStatusText();
   const words = await DB.all();
   const mastered = words.filter((w) => w.box === MAX_BOX).length;
   const weak = words.filter((w) => w.box === 1 && w.wrong > 0).length;
@@ -1049,6 +1051,167 @@ $('#btn-key-save').addEventListener('click', async () => {
     status.textContent = '❌ ' + err.message;
   }
 });
+
+/* ───── 구글 시트 동기화 (시트 → 앱, 한 방향) ───── */
+
+const SHEET_AUTO_GAP = 30 * 60 * 1000; // 앱을 열 때 자동 동기화는 30분에 한 번까지
+
+// 시트 링크 → CSV 주소. 일반 편집 링크(/d/ID/edit#gid=..)와 '웹에 게시' CSV 링크 둘 다 받는다.
+function sheetCsvUrl(link) {
+  link = String(link || '').trim();
+  if (/\/spreadsheets\/d\/e\//.test(link)) {
+    const u = new URL(link);
+    u.pathname = u.pathname.replace(/\/pubhtml$/, '/pub');
+    u.searchParams.set('output', 'csv');
+    return u.toString();
+  }
+  const id = link.match(/\/spreadsheets\/d\/([\w-]{20,})/)?.[1] || (/^[\w-]{30,}$/.test(link) ? link : null);
+  if (!id) return null;
+  const gid = link.match(/[#&?]gid=(\d+)/)?.[1] || '0';
+  return `https://docs.google.com/spreadsheets/d/${id}/gviz/tq?tqx=out:csv&headers=0&gid=${gid}`;
+}
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+      else if (c === '"') q = false;
+      else cell += c;
+    } else if (c === '"') q = true;
+    else if (c === ',') { row.push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += c;
+  }
+  if (cell || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+async function fetchSheetWords(link) {
+  const url = sheetCsvUrl(link);
+  if (!url) throw new Error('구글 시트 링크가 아닌 것 같아요. 시트 주소창의 링크를 그대로 붙여넣어 주세요.');
+  let res;
+  try { res = await fetch(url, { cache: 'no-store' }); } catch { throw new Error('시트를 열 수 없어요. 인터넷 연결과 시트 공유 설정(링크가 있는 모든 사용자)을 확인해 주세요.'); }
+  const text = res.ok ? await res.text() : '';
+  if (!res.ok || /^\s*<(!doctype|html)/i.test(text)) throw new Error('시트를 열 수 없어요. 공유 → "링크가 있는 모든 사용자(뷰어)"로 바꿔 주세요.');
+  const seen = new Set();
+  return parseCsv(text)
+    .map((r) => r.map((c) => c.trim()))
+    .filter((r) => /^[a-z][a-z' -]*$/i.test(r[0] || '')) // 제목 줄(영어 단어/word…)·빈 줄은 건너뜀
+    .filter((r) => !/^(word|words|english|영어)$/i.test(r[0]))
+    .filter((r) => !seen.has(norm(r[0])) && seen.add(norm(r[0])))
+    .map(([word, meaning = '', emoji = '', exampleEn = '', exampleKo = '']) => ({ word, meaning, emoji, exampleEn, exampleKo }));
+}
+
+let syncing = false;
+
+async function syncSheet({ silent = false } = {}) {
+  const link = LS.get('sheetUrl');
+  if (!link || syncing) return null;
+  syncing = true;
+  try {
+    const rows = await fetchSheetWords(link);
+    const existing = new Map((await DB.all()).map((w) => [norm(w.word), w]));
+    const fields = ['meaning', 'emoji', 'exampleEn', 'exampleKo'];
+
+    // 새 단어 중 빈 칸이 있으면 Gemini로 채운다 (키가 없으면 그대로)
+    const fresh = rows.filter((r) => !existing.has(norm(r.word)));
+    const needAi = fresh.filter((r) => fields.some((f) => !r[f]));
+    let aiNote = '';
+    if (needAi.length && LS.get('apiKey')) {
+      try {
+        const filled = new Map();
+        for (let i = 0; i < needAi.length; i += 25) {
+          const got = await askGemini([{ text: promptText(needAi.slice(i, i + 25).map((r) => r.word)) }]);
+          got.forEach((g) => filled.set(norm(g.word), g));
+        }
+        needAi.forEach((r) => {
+          const g = filled.get(norm(r.word));
+          if (g) fields.forEach((f) => { if (!r[f]) r[f] = g[f] || ''; });
+        });
+      } catch (err) {
+        aiNote = ` (AI 채우기 실패: ${err.message})`;
+      }
+    }
+
+    const records = [];
+    let added = 0, updated = 0, skipped = 0;
+    for (const r of rows) {
+      const old = existing.get(norm(r.word));
+      if (!old) {
+        if (!r.meaning) { skipped++; continue; } // 뜻이 없으면 퀴즈를 못 내니 다음 번에
+        records.push(newWord(r));
+        added++;
+      } else {
+        // 시트에 적힌 칸만 덮어쓴다. 학습 기록(단계·맞힘·틀림)은 그대로.
+        const change = {};
+        fields.forEach((f) => {
+          const v = f === 'emoji' ? firstEmoji(r[f]) : r[f];
+          if (v && v !== old[f]) change[f] = v;
+        });
+        if (Object.keys(change).length) { records.push({ ...old, ...change }); updated++; }
+      }
+    }
+    if (records.length) await DB.putMany(records);
+    LS.set('sheetAt', Date.now());
+    let msg = `✅ 시트 ${rows.length}개 확인 · 새 단어 ${added}개 · 고친 단어 ${updated}개`;
+    if (skipped) msg += ` · 뜻이 비어 건너뛴 단어 ${skipped}개${LS.get('apiKey') ? '' : ' (B칸에 뜻을 적거나 Gemini 키를 넣어 주세요)'}`;
+    LS.set('sheetMsg', msg + aiNote);
+    return { added, updated, skipped, msg: msg + aiNote };
+  } catch (err) {
+    if (!silent) throw err;
+    LS.set('sheetMsg', '❌ ' + err.message);
+    return null;
+  } finally {
+    syncing = false;
+  }
+}
+
+function sheetStatusText() {
+  const at = Number(LS.get('sheetAt') || 0);
+  const when = at ? new Date(at).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+  return [LS.get('sheetMsg'), when && `마지막 가져오기: ${when}`].filter(Boolean).join('\n');
+}
+
+$('#btn-sheet-save').addEventListener('click', () => {
+  const link = $('#sheet-url').value.trim();
+  if (!link) { LS.del('sheetUrl'); LS.del('sheetMsg'); $('#sheet-status').textContent = '연동을 껐어요.'; return; }
+  if (!sheetCsvUrl(link)) { $('#sheet-status').textContent = '❌ 구글 시트 링크가 아닌 것 같아요.'; return; }
+  LS.set('sheetUrl', link);
+  $('#sheet-status').textContent = '저장했어요. "지금 가져오기"를 눌러 보세요.';
+});
+
+$('#btn-sheet-sync').addEventListener('click', async () => {
+  const link = $('#sheet-url').value.trim();
+  if (link && link !== LS.get('sheetUrl')) {
+    if (!sheetCsvUrl(link)) { $('#sheet-status').textContent = '❌ 구글 시트 링크가 아닌 것 같아요.'; return; }
+    LS.set('sheetUrl', link);
+  }
+  if (!LS.get('sheetUrl')) { $('#sheet-status').textContent = '시트 링크를 먼저 넣어 주세요.'; return; }
+  const btn = $('#btn-sheet-sync');
+  btn.disabled = true;
+  $('#sheet-status').textContent = '시트에서 단어를 가져오는 중…';
+  try {
+    await syncSheet();
+    $('#sheet-status').textContent = sheetStatusText();
+    renderSettings();
+  } catch (err) {
+    $('#sheet-status').textContent = '❌ ' + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+async function autoSyncSheet() {
+  if (!LS.get('sheetUrl') || !navigator.onLine) return;
+  if (Date.now() - Number(LS.get('sheetAt') || 0) < SHEET_AUTO_GAP) return;
+  const r = await syncSheet({ silent: true });
+  if (r?.added && !kid.hidden && $('.hello')) renderHome(); // 첫 화면이면 새 단어 반영
+}
 
 $('#btn-export').addEventListener('click', async () => {
   const words = await DB.all();
@@ -1095,3 +1258,5 @@ $('#btn-wipe').addEventListener('click', async () => {
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
 navigator.storage?.persist?.();
 renderHome();
+autoSyncSheet();
+document.addEventListener('visibilitychange', () => { if (!document.hidden) autoSyncSheet(); });

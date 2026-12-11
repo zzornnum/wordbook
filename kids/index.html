@@ -95,6 +95,17 @@
       </div>
 
       <div class="panel">
+        <h2>📊 구글 시트에서 단어 가져오기</h2>
+        <p class="muted">구글 시트에 단어를 적어 두면 앱을 열 때마다 새 단어를 가져와요. 칸 순서: <b>A 영어 단어 · B 뜻 · C 그림(이모지) · D 영어 예문 · E 예문 해석</b>. A만 적어도 되고, 빈 칸은 Gemini 키가 있으면 AI가 채워요. 시트는 공유 → "링크가 있는 모든 사용자(뷰어)"로 해 주세요.</p>
+        <input id="sheet-url" type="url" placeholder="https://docs.google.com/spreadsheets/d/..." autocomplete="off" autocapitalize="off">
+        <div class="row">
+          <button id="btn-sheet-save" class="btn">링크 저장</button>
+          <button id="btn-sheet-sync" class="btn primary">지금 가져오기</button>
+        </div>
+        <p id="sheet-status" class="muted" style="white-space:pre-line"></p>
+      </div>
+
+      <div class="panel">
         <h2>학습 현황</h2>
         <p id="stats"></p>
       </div>
