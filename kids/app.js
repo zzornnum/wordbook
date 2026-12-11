@@ -1098,7 +1098,7 @@ async function fetchSheetWords(link) {
   const url = sheetCsvUrl(link);
   if (!url) throw new Error('구글 시트 링크가 아닌 것 같아요. 시트 주소창의 링크를 그대로 붙여넣어 주세요.');
   let res;
-  try { res = await fetch(url, { cache: 'no-store' }); } catch { throw new Error('시트를 열 수 없어요. 인터넷 연결과 시트 공유 설정(링크가 있는 모든 사용자)을 확인해 주세요.'); }
+  try { res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout?.(20000) }); } catch { throw new Error('시트를 열 수 없어요. 인터넷 연결과 시트 공유 설정(링크가 있는 모든 사용자)을 확인해 주세요.'); }
   const text = res.ok ? await res.text() : '';
   if (!res.ok || /^\s*<(!doctype|html)/i.test(text)) throw new Error('시트를 열 수 없어요. 공유 → "링크가 있는 모든 사용자(뷰어)"로 바꿔 주세요.');
   const seen = new Set();
@@ -1110,67 +1110,86 @@ async function fetchSheetWords(link) {
     .map(([word, meaning = '', emoji = '', exampleEn = '', exampleKo = '']) => ({ word, meaning, emoji, exampleEn, exampleKo }));
 }
 
+let syncJob = null;
 let syncing = false;
 
-async function syncSheet({ silent = false } = {}) {
+const syncProgress = (msg) => { $('#sheet-status').textContent = msg; };
+
+// 이미 가져오는 중이면 새로 시작하지 않고 진행 중인 작업을 같이 기다린다.
+function syncSheet() {
+  if (!syncJob) {
+    syncing = true;
+    syncJob = runSync().finally(() => { syncJob = null; syncing = false; });
+  }
+  return syncJob;
+}
+
+async function runSync() {
   const link = sheetLink();
-  if (!link || syncing) return null;
-  syncing = true;
+  if (!link) return null;
   try {
+    syncProgress('시트에서 단어를 가져오는 중…');
     const rows = await fetchSheetWords(link);
     const existing = new Map((await DB.all()).map((w) => [norm(w.word), w]));
     const fields = ['meaning', 'emoji', 'exampleEn', 'exampleKo'];
+    let added = 0, updated = 0, skipped = 0, aiNote = '';
 
-    // 새 단어 중 빈 칸이 있으면 Gemini로 채운다 (키가 없으면 그대로)
-    const fresh = rows.filter((r) => !existing.has(norm(r.word)));
-    const needAi = fresh.filter((r) => fields.some((f) => !r[f]));
-    let aiNote = '';
-    if (needAi.length && LS.get('apiKey')) {
-      try {
-        const filled = new Map();
-        for (let i = 0; i < needAi.length; i += 25) {
-          const got = await askGemini([{ text: promptText(needAi.slice(i, i + 25).map((r) => r.word)) }]);
-          got.forEach((g) => filled.set(norm(g.word), g));
-        }
-        needAi.forEach((r) => {
-          const g = filled.get(norm(r.word));
-          if (g) fields.forEach((f) => { if (!r[f]) r[f] = g[f] || ''; });
-        });
-      } catch (err) {
-        aiNote = ` (AI 채우기 실패: ${err.message})`;
-      }
-    }
-
-    const records = [];
-    let added = 0, updated = 0, skipped = 0;
+    // 1) 이미 있는 단어: 시트에 적힌 칸만 덮어쓴다. 학습 기록(단계·맞힘·틀림)은 그대로.
+    const changed = [];
     for (const r of rows) {
       const old = existing.get(norm(r.word));
-      if (!old) {
-        if (!r.meaning) { skipped++; continue; } // 뜻이 없으면 퀴즈를 못 내니 다음 번에
-        records.push(newWord(r));
-        added++;
-      } else {
-        // 시트에 적힌 칸만 덮어쓴다. 학습 기록(단계·맞힘·틀림)은 그대로.
-        const change = {};
-        fields.forEach((f) => {
-          const v = f === 'emoji' ? firstEmoji(r[f]) : r[f];
-          if (v && v !== old[f]) change[f] = v;
-        });
-        if (Object.keys(change).length) { records.push({ ...old, ...change }); updated++; }
-      }
+      if (!old) continue;
+      const change = {};
+      fields.forEach((f) => {
+        const v = f === 'emoji' ? firstEmoji(r[f]) : r[f];
+        if (v && v !== old[f]) change[f] = v;
+      });
+      if (Object.keys(change).length) changed.push({ ...old, ...change });
     }
-    if (records.length) await DB.putMany(records);
+    if (changed.length) await DB.putMany(changed);
+    updated = changed.length;
+
+    // 2) 새 단어: 칸이 다 차 있으면 바로 저장
+    const fresh = rows.filter((r) => !existing.has(norm(r.word)));
+    const ready = fresh.filter((r) => fields.every((f) => r[f]));
+    if (ready.length) await DB.putMany(ready.map(newWord));
+    added += ready.length;
+
+    // 3) 빈 칸이 있는 새 단어: Gemini로 채우면서 10개씩 바로 저장 (중간에 멈춰도 그때까지는 남음)
+    const needAi = fresh.filter((r) => !fields.every((f) => r[f]));
+    const hasKey = !!LS.get('apiKey');
+    const BATCH = 10;
+    for (let i = 0; i < needAi.length; i += BATCH) {
+      const part = needAi.slice(i, i + BATCH);
+      if (hasKey && !aiNote) {
+        syncProgress(`AI가 뜻·그림·예문을 만드는 중… ${Math.min(i + BATCH, needAi.length)} / ${needAi.length}`);
+        try {
+          const got = new Map((await askGemini([{ text: promptText(part.map((r) => r.word)) }],
+            (m) => syncProgress(m))).map((g) => [norm(g.word), g]));
+          part.forEach((r) => {
+            const g = got.get(norm(r.word));
+            if (g) fields.forEach((f) => { if (!r[f]) r[f] = g[f] || ''; });
+          });
+        } catch (err) {
+          aiNote = `
+⚠️ AI 채우기가 중간에 멈췄어요: ${err.message} 나머지는 다음에 가져올 때 이어서 해요.`;
+        }
+      }
+      const ok = part.filter((r) => r.meaning); // 뜻이 없으면 퀴즈를 못 내니 다음 번에
+      if (ok.length) await DB.putMany(ok.map(newWord));
+      added += ok.length;
+      skipped += part.length - ok.length;
+    }
+
     LS.set('sheetAt', Date.now());
     let msg = `✅ 시트 ${rows.length}개 확인 · 새 단어 ${added}개 · 고친 단어 ${updated}개`;
-    if (skipped) msg += ` · 뜻이 비어 건너뛴 단어 ${skipped}개${LS.get('apiKey') ? '' : ' (B칸에 뜻을 적거나 Gemini 키를 넣어 주세요)'}`;
+    if (!added && !updated) msg = `✅ 시트 ${rows.length}개 확인 · 새로 바뀐 것이 없어요`;
+    if (skipped) msg += ` · 뜻이 비어 못 넣은 단어 ${skipped}개${hasKey ? '' : ' (B칸에 뜻을 적거나 Gemini 키를 넣어 주세요)'}`;
     LS.set('sheetMsg', msg + aiNote);
-    return { added, updated, skipped, msg: msg + aiNote };
+    return { added, updated, skipped };
   } catch (err) {
-    if (!silent) throw err;
     LS.set('sheetMsg', '❌ ' + err.message);
     return null;
-  } finally {
-    syncing = false;
   }
 }
 
@@ -1197,22 +1216,21 @@ $('#btn-sheet-sync').addEventListener('click', async () => {
   if (!sheetLink()) { $('#sheet-status').textContent = '시트 링크를 먼저 넣어 주세요.'; return; }
   const btn = $('#btn-sheet-sync');
   btn.disabled = true;
-  $('#sheet-status').textContent = '시트에서 단어를 가져오는 중…';
+  btn.textContent = '가져오는 중…';
+  if (syncing) syncProgress('이미 가져오는 중이에요. 잠시만 기다려 주세요…');
   try {
     await syncSheet();
-    $('#sheet-status').textContent = sheetStatusText();
-    renderSettings();
-  } catch (err) {
-    $('#sheet-status').textContent = '❌ ' + err.message;
   } finally {
     btn.disabled = false;
+    btn.textContent = '지금 가져오기';
   }
+  renderSettings();
 });
 
 async function autoSyncSheet() {
   if (!sheetLink() || !navigator.onLine) return;
   if (Date.now() - Number(LS.get('sheetAt') || 0) < SHEET_AUTO_GAP) return;
-  const r = await syncSheet({ silent: true });
+  const r = await syncSheet();
   if (r?.added && !kid.hidden && $('.hello')) renderHome(); // 첫 화면이면 새 단어 반영
 }
 
