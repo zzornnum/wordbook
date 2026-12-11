@@ -1239,6 +1239,36 @@ $('#btn-sheet-sync').addEventListener('click', async () => {
   renderSettings();
 });
 
+// 시트에서 지운 단어를 앱에서도 정리. 기본 단어 세트(packs.js)에 있는 단어는 남긴다.
+$('#btn-sheet-prune').addEventListener('click', async () => {
+  if (!sheetLink()) { $('#sheet-status').textContent = '시트 링크를 먼저 넣어 주세요.'; return; }
+  const btn = $('#btn-sheet-prune');
+  btn.disabled = true;
+  syncProgress('시트와 비교하는 중…');
+  try {
+    const inSheet = new Set((await fetchSheetWords(sheetLink())).map((r) => norm(r.word)));
+    if (!inSheet.size) { syncProgress('❌ 시트가 비어 있어서 지우지 않았어요.'); return; }
+    const inPacks = new Set(PACKS.flatMap((p) => p.words.map((w) => norm(w[0]))));
+    const extra = (await DB.all()).filter((w) => !inSheet.has(norm(w.word)) && !inPacks.has(norm(w.word)));
+    if (!extra.length) { syncProgress('✅ 시트에 없는 단어가 없어요.'); return; }
+    const sample = extra.slice(0, 8).map((w) => w.word).join(', ') + (extra.length > 8 ? ' …' : '');
+    if (!confirm(`시트에 없는 단어 ${extra.length}개를 지울까요?
+(${sample})
+
+기본 단어 세트 단어는 남아요. 지운 단어의 학습 기록도 함께 지워져요.`)) {
+      syncProgress('지우지 않았어요.');
+      return;
+    }
+    for (const w of extra) await DB.remove(w.id);
+    LS.set('sheetMsg', `🗑️ 시트에 없는 단어 ${extra.length}개를 지웠어요.`);
+    renderSettings();
+  } catch (err) {
+    syncProgress('❌ ' + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 async function autoSyncSheet() {
   if (!sheetLink() || !navigator.onLine) return;
   if (Date.now() - Number(LS.get('sheetAt') || 0) < SHEET_AUTO_GAP) return;
