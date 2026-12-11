@@ -1,0 +1,1097 @@
+'use strict';
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const DAY = 24 * 60 * 60 * 1000;
+// 라이트너 단계별 다음 복습까지의 일수. 아이용이라 어른용(1·3·7·14·30)보다 촘촘하게.
+const INTERVALS = [0, 1, 2, 4, 7, 14];
+const MAX_BOX = 5;
+const SESSION_SIZE = 8;          // 한 번 퀴즈에 나오는 문제 수 (아이 집중 시간에 맞춤)
+const STARS_PER_STICKER = 100;
+const STICKERS = [
+  '🦁', '🐯', '🐼', '🐨', '🐸', '🐵', '🦊', '🐰', '🐻', '🐷', '🐮', '🐔',
+  '🐧', '🦄', '🐳', '🐬', '🦖', '🦕', '🐢', '🐙', '🦋', '🐞', '🚀', '🚂',
+  '🚒', '🚓', '🚜', '🚁', '⛵', '🍦', '🍩', '🍉', '🍓', '🌈', '🌻', '🎈',
+  '⚽', '🎸', '🐶', '🐱', '🦒', '🦓', '🐘', '🦉', '🦜', '🐠',
+  '🦀', '🍭', '👑', '🏆',
+];
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = (w) => String(w ?? '').trim().toLowerCase();
+const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const shuffle = (arr) => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  return a;
+};
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
+// 이모지 칸에는 그림 하나만 (여러 글자를 넣어도 첫 그림만 쓴다)
+function firstEmoji(s) {
+  s = String(s ?? '').trim();
+  if (!s) return '';
+  if (window.Intl?.Segmenter) {
+    for (const { segment } of new Intl.Segmenter('ko', { granularity: 'grapheme' }).segment(s)) return segment;
+  }
+  return [...s][0];
+}
+
+// 어른용 앱과 같은 주소(zzornnum.github.io)에 올라가므로, 저장 이름에 kids.를 붙여 섞이지 않게 한다
+const LS = {
+  get: (k) => localStorage.getItem('kids.' + k),
+  set: (k, v) => localStorage.setItem('kids.' + k, String(v)),
+  del: (k) => localStorage.removeItem('kids.' + k),
+};
+const getStars = () => Number(LS.get('stars') || 0);
+const stickerCount = (stars = getStars()) => Math.min(STICKERS.length, Math.floor(stars / STARS_PER_STICKER));
+
+/* ───────────── 저장소 (IndexedDB) ───────────── */
+
+const DB = {
+  _db: null,
+  open() {
+    if (this._db) return Promise.resolve(this._db);
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open('wordbook-kids', 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore('words', { keyPath: 'id', autoIncrement: true });
+      };
+      req.onsuccess = () => { this._db = req.result; resolve(this._db); };
+      req.onerror = () => reject(req.error);
+    });
+  },
+  async _run(mode, fn) {
+    const db = await this.open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('words', mode);
+      const result = fn(tx.objectStore('words'));
+      tx.oncomplete = () => resolve(result && 'result' in result ? result.result : undefined);
+      tx.onerror = () => reject(tx.error);
+    });
+  },
+  all() { return this._run('readonly', (s) => s.getAll()); },
+  put(word) { return this._run('readwrite', (s) => s.put(word)); },
+  putMany(words) { return this._run('readwrite', (s) => { words.forEach((w) => s.put(w)); }); },
+  remove(id) { return this._run('readwrite', (s) => s.delete(id)); },
+  clear() { return this._run('readwrite', (s) => s.clear()); },
+};
+
+function newWord(fields) {
+  return {
+    word: fields.word.trim(),
+    emoji: firstEmoji(fields.emoji),
+    meaning: fields.meaning || '',
+    exampleEn: fields.exampleEn || '',
+    exampleKo: fields.exampleKo || '',
+    createdAt: Date.now(),
+    box: 1,
+    due: 0,
+    correct: 0,
+    wrong: 0,
+    lastReviewed: null,
+  };
+}
+
+/* ───────────── 소리 ───────────── */
+
+let enVoice = null;
+function pickVoice() {
+  if (!('speechSynthesis' in window)) return;
+  const voices = speechSynthesis.getVoices();
+  const us = voices.filter((v) => /^en[-_]US/i.test(v.lang));
+  enVoice = us.find((v) => /Samantha|Google US English|Aria|Jenny|Ava/i.test(v.name))
+    || us.find((v) => v.localService) || us[0]
+    || voices.find((v) => /^en/i.test(v.lang)) || null;
+}
+if ('speechSynthesis' in window) {
+  pickVoice();
+  speechSynthesis.onvoiceschanged = pickVoice;
+}
+
+function speak(text, rate = 0.8) {
+  return new Promise((resolve) => {
+    if (!('speechSynthesis' in window) || !text) return resolve();
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'en-US';
+    if (enVoice) u.voice = enVoice;
+    u.rate = rate;
+    u.onend = u.onerror = () => resolve();
+    speechSynthesis.speak(u);
+    setTimeout(resolve, 5000);
+  });
+}
+
+// 효과음은 파일 없이 직접 합성 (오프라인에서도 동작)
+let actx = null;
+function tone(freqs, dur = 0.15, type = 'sine', gap = 0.1, vol = 0.22) {
+  try {
+    actx ||= new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+    const t0 = actx.currentTime + 0.02;
+    freqs.forEach((f, i) => {
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      const t = t0 + i * gap;
+      o.type = type;
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g).connect(actx.destination);
+      o.start(t);
+      o.stop(t + dur + 0.05);
+    });
+  } catch { /* 소리가 안 나도 앱은 계속 */ }
+}
+const sfx = {
+  tap: () => tone([660], 0.07, 'sine', 0, 0.12),
+  right: () => tone([659, 784, 1047], 0.2, 'triangle', 0.1),
+  wrong: () => tone([311, 247], 0.22, 'sine', 0.16, 0.18),
+  fanfare: () => tone([523, 659, 784, 1047, 784, 1047], 0.22, 'triangle', 0.13),
+};
+
+/* ───────────── 아이 화면 ───────────── */
+
+const kid = $('#kid');
+
+let screenId = 0;   // 화면이 바뀌면 이전 화면의 예약된 소리·전환을 무시하기 위한 번호
+const later = (ms, fn) => { const id = screenId; setTimeout(() => { if (id === screenId) fn(); }, ms); };
+
+function setScreen(html, cls) {
+  screenId++;
+  window.speechSynthesis?.cancel();
+  kid.className = 'screen ' + cls;
+  kid.innerHTML = html;
+  window.scrollTo(0, 0);
+}
+
+// "지호" → "지호야", "민준" → "민준아"
+function greeting(name) {
+  if (!name) return '안녕!';
+  const c = name.charCodeAt(name.length - 1);
+  const batchim = c >= 0xac00 && c <= 0xd7a3 && (c - 0xac00) % 28 !== 0;
+  return `${name}${batchim ? '아' : '야'}, 안녕!`;
+}
+
+const wordPic = (w) => (w.emoji ? esc(w.emoji) : '<span class="pic-text">' + esc(w.meaning || '?') + '</span>');
+
+async function renderHome() {
+  const words = await DB.all();
+  const now = Date.now();
+  const due = words.filter((w) => w.due <= now).length;
+  const stars = getStars();
+  const got = stickerCount(stars);
+  const toNext = STARS_PER_STICKER - (stars % STARS_PER_STICKER);
+
+  let sub;
+  if (!words.length) sub = '아직 단어가 없어요.<br>엄마 아빠한테 단어를 넣어 달라고 해요!';
+  else if (words.length < 2) sub = '단어가 2개 넘게 있어야 퀴즈를 할 수 있어요.';
+  else if (due) sub = `오늘 공부할 단어가 <b>${due}개</b> 있어요!`;
+  else sub = '오늘 공부 끝! 🎉 더 놀아도 돼요.';
+
+  setScreen(`
+    <header class="topbar">
+      <div class="star-pill" aria-label="별 ${stars}개">⭐ <b>${stars}</b></div>
+      <button class="parent-btn" id="go-parent">🔒 부모</button>
+    </header>
+    <section class="hello">
+      <div class="mascot" aria-hidden="true">🐻</div>
+      <h1>${esc(greeting(LS.get('name') || ''))}</h1>
+      <p>${sub}</p>
+    </section>
+    <div class="big-buttons">
+      <button class="big b-quiz" id="go-quiz" ${words.length < 2 ? 'disabled' : ''}>
+        <span class="ico">🎮</span><span class="lbl">퀴즈 놀이</span>
+        ${due && words.length >= 2 ? `<span class="count">${due}</span>` : ''}
+      </button>
+      <button class="big b-cards" id="go-cards" ${!words.length ? 'disabled' : ''}>
+        <span class="ico">📖</span><span class="lbl">단어 카드</span>
+      </button>
+      <button class="big b-stickers" id="go-stickers">
+        <span class="ico">${got ? STICKERS[got - 1] : '🎁'}</span><span class="lbl">스티커북</span>
+      </button>
+    </div>
+    ${got < STICKERS.length ? `
+    <div class="next-sticker">
+      <span>다음 스티커까지 ⭐ ${toNext}개</span>
+      <div class="meter"><div style="width:${((STARS_PER_STICKER - toNext) / STARS_PER_STICKER) * 100}%"></div></div>
+    </div>` : ''}
+  `, 'home');
+
+  $('#go-parent').onclick = () => { sfx.tap(); renderGate(); };
+  $('#go-quiz').onclick = () => { sfx.tap(); startQuiz(); };
+  $('#go-cards').onclick = () => { sfx.tap(); renderCards(); };
+  $('#go-stickers').onclick = () => { sfx.tap(); renderStickers(); };
+}
+
+const backBtn = '<button class="back-btn" id="back" aria-label="처음으로">🏠</button>';
+
+/* ───── 단어 카드 ───── */
+
+let cardWords = [];
+
+async function renderCards() {
+  cardWords = (await DB.all()).sort((a, b) => b.createdAt - a.createdAt);
+  setScreen(`
+    <header class="topbar">${backBtn}<h2>📖 단어 카드</h2><span></span></header>
+    <p class="hint">카드를 누르면 소리가 나와요</p>
+    <div class="card-grid">
+      ${cardWords.map((w, i) => `
+        <button class="mini-card" data-i="${i}">
+          <span class="pic">${wordPic(w)}</span>
+          <span class="en">${esc(w.word)}</span>
+        </button>`).join('')}
+    </div>
+  `, 'cards');
+  $('#back').onclick = renderHome;
+  $('.card-grid').onclick = (e) => {
+    const b = e.target.closest('[data-i]');
+    if (b) openCard(Number(b.dataset.i));
+  };
+}
+
+function openCard(i) {
+  const w = cardWords[i];
+  const old = $('.overlay');
+  if (old) old.remove();
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.innerHTML = `
+    <div class="word-card pop">
+      <button class="close" aria-label="닫기">✕</button>
+      <div class="pic-xl">${wordPic(w)}</div>
+      <button class="en-xl" data-say="word">${esc(w.word)} <span class="spk">🔊</span></button>
+      <div class="ko-xl">${esc(w.meaning)}</div>
+      ${w.exampleEn ? `
+        <button class="sentence" data-say="sentence">
+          <span class="s-en">${esc(w.exampleEn)} <span class="spk">🔊</span></span>
+          <span class="s-ko">${esc(w.exampleKo)}</span>
+        </button>` : ''}
+      <div class="card-nav">
+        <button class="nav-btn" data-go="${i - 1}" ${i === 0 ? 'disabled' : ''} aria-label="이전">◀</button>
+        <span>${i + 1} / ${cardWords.length}</span>
+        <button class="nav-btn" data-go="${i + 1}" ${i === cardWords.length - 1 ? 'disabled' : ''} aria-label="다음">▶</button>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  ov.onclick = (e) => {
+    if (e.target === ov || e.target.closest('.close')) { ov.remove(); window.speechSynthesis?.cancel(); return; }
+    const go = e.target.closest('[data-go]');
+    if (go && !go.disabled) { sfx.tap(); openCard(Number(go.dataset.go)); return; }
+    const say = e.target.closest('[data-say]');
+    if (say) speak(say.dataset.say === 'word' ? w.word : w.exampleEn, say.dataset.say === 'word' ? 0.75 : 0.85);
+  };
+  // 옆으로 밀어서 넘기기
+  let x0 = null;
+  ov.addEventListener('touchstart', (e) => { x0 = e.touches[0].clientX; }, { passive: true });
+  ov.addEventListener('touchend', (e) => {
+    if (x0 == null) return;
+    const dx = e.changedTouches[0].clientX - x0;
+    x0 = null;
+    if (Math.abs(dx) < 60) return;
+    const j = dx < 0 ? i + 1 : i - 1;
+    if (j >= 0 && j < cardWords.length) { sfx.tap(); openCard(j); }
+  });
+  setTimeout(() => speak(w.word, 0.75), 250);
+}
+
+/* ───── 스티커북 ───── */
+
+function renderStickers() {
+  const stars = getStars();
+  const got = stickerCount(stars);
+  setScreen(`
+    <header class="topbar">${backBtn}<h2>🎁 스티커북</h2><div class="star-pill">⭐ <b>${stars}</b></div></header>
+    <p class="hint">퀴즈에서 ⭐ ${STARS_PER_STICKER}개를 모으면 스티커가 1장 생겨요! (${got} / ${STICKERS.length})</p>
+    <div class="sticker-grid">
+      ${STICKERS.map((s, i) => i < got
+        ? `<div class="sticker got" style="--r:${(i * 37) % 17 - 8}deg">${s}</div>`
+        : '<div class="sticker locked">?</div>').join('')}
+    </div>
+  `, 'stickers');
+  $('#back').onclick = renderHome;
+  $('.sticker-grid').onclick = (e) => {
+    const s = e.target.closest('.sticker.got');
+    if (!s) return;
+    sfx.right();
+    s.classList.remove('wiggle');
+    void s.offsetWidth;
+    s.classList.add('wiggle');
+  };
+}
+
+/* ───── 퀴즈 ───── */
+
+const quiz = { items: [], i: 0, pool: [], stars: 0, stickersBefore: 0, locked: false };
+
+// 많이 틀린 단어일수록 더 자주 뽑히도록 가중치
+const weight = (w) => 1 + (4 * w.wrong) / (w.correct + w.wrong + 1) + (w.box === 1 ? 1 : 0);
+
+function pickWeighted(words, n) {
+  const pool = [...words];
+  const out = [];
+  while (out.length < n && pool.length) {
+    const total = pool.reduce((s, w) => s + weight(w), 0);
+    let r = Math.random() * total;
+    let i = 0;
+    for (; i < pool.length - 1; i++) {
+      r -= weight(pool[i]);
+      if (r <= 0) break;
+    }
+    out.push(pool.splice(i, 1)[0]);
+  }
+  return out;
+}
+
+async function startQuiz() {
+  const words = await DB.all();
+  if (words.length < 2) return renderHome();
+  const now = Date.now();
+  const due = words.filter((w) => w.due <= now);
+  const rest = words.filter((w) => w.due > now);
+  // 오늘 복습할 단어 먼저. 모자라면 다른 단어로 채워서 언제든 놀 수 있게 (채운 단어는 단계가 올라가지 않음)
+  const main = pickWeighted(due, SESSION_SIZE);
+  const extra = pickWeighted(rest, Math.min(SESSION_SIZE, words.length) - main.length);
+  Object.assign(quiz, {
+    items: [
+      ...main.map((w) => ({ w, practice: false, retry: false, tries: 0 })),
+      ...extra.map((w) => ({ w, practice: true, retry: false, tries: 0 })),
+    ],
+    i: 0, pool: words, stars: 0, stickersBefore: stickerCount(), locked: false,
+  });
+  renderQuestion();
+}
+
+function quizHeader() {
+  const pct = (quiz.i / quiz.items.length) * 100;
+  return `
+    <header class="topbar">
+      ${backBtn}
+      <div class="track"><div class="fill" style="width:${pct}%"></div><span class="runner" style="left:${pct}%">🐢</span></div>
+      <div class="star-pill">⭐ <b id="q-stars">${quiz.stars}</b></div>
+    </header>`;
+}
+
+function renderQuestion() {
+  if (quiz.i >= quiz.items.length) return renderDone();
+  const item = quiz.items[quiz.i];
+  const w = item.w;
+
+  // 처음 보는 단어는 문제 전에 먼저 소개
+  if (!w.lastReviewed && !item.retry && !item.introduced) return renderIntro(item);
+
+  // 영어 단어를 보여 주고 읽어 준 뒤 → 한글 뜻 고르기. 그림은 정답을 고른 뒤에만 보여 준다.
+  if (!item.opts) {
+    const n = Math.min(4, quiz.pool.length);
+    const same = (a, b) => norm(a.word) === norm(b.word) || norm(a.meaning) === norm(b.meaning);
+    const others = shuffle(quiz.pool.filter((x) => x.id !== w.id && x.meaning && !same(x, w)));
+    const distract = [];
+    for (const x of others) {
+      if (distract.length >= n - 1) break;
+      if (!distract.some((d) => same(d, x))) distract.push(x);
+    }
+    item.opts = shuffle([w, ...distract]);
+  }
+
+  setScreen(`
+    ${quizHeader()}
+    <div class="ask read">
+      <div class="reveal" id="q-pic" aria-hidden="true"><span class="q-mark">?</span></div>
+      <button class="en-q" id="q-say">${esc(w.word)} <span class="spk">🔊</span></button>
+      <p>무슨 뜻일까요?</p>
+    </div>
+    <div class="options n${item.opts.length}">
+      ${item.opts.map((o, k) => `
+        <button class="opt c${k}" data-k="${k}"><span class="ko">${esc(o.meaning || '?')}</span></button>`).join('')}
+    </div>
+    <p class="feedback" id="feedback">&nbsp;</p>
+  `, 'quiz');
+
+  $('#back').onclick = () => { renderHome(); };
+  $('#q-say').onclick = () => speak(w.word, 0.75);
+  later(350, () => speak(w.word, 0.75));
+  $('.options').onclick = (e) => {
+    const b = e.target.closest('.opt');
+    if (b && !b.disabled) choose(b, item.opts[Number(b.dataset.k)]);
+  };
+}
+
+function renderIntro(item) {
+  const w = item.w;
+  setScreen(`
+    ${quizHeader()}
+    <div class="word-card intro pop">
+      <div class="badge-new">✨ 새 단어예요!</div>
+      <div class="pic-xl">${wordPic(w)}</div>
+      <button class="en-xl" id="i-say">${esc(w.word)} <span class="spk">🔊</span></button>
+      <div class="ko-xl">${esc(w.meaning)}</div>
+      ${w.exampleEn ? `
+        <button class="sentence" id="i-sent">
+          <span class="s-en">${esc(w.exampleEn)} <span class="spk">🔊</span></span>
+          <span class="s-ko">${esc(w.exampleKo)}</span>
+        </button>` : ''}
+    </div>
+    <div class="center"><button class="go-btn" id="i-ok">알았어요! 👍</button></div>
+  `, 'quiz');
+  $('#back').onclick = renderHome;
+  $('#i-say').onclick = () => speak(w.word, 0.75);
+  if ($('#i-sent')) $('#i-sent').onclick = () => speak(w.exampleEn, 0.85);
+  $('#i-ok').onclick = () => { sfx.tap(); item.introduced = true; renderQuestion(); };
+  later(350, () => speak(w.word, 0.75));
+}
+
+async function record(item, firstTry) {
+  if (item.retry) return;
+  const w = item.w;
+  const today = startOfDay(Date.now());
+  w.lastReviewed = Date.now();
+  if (firstTry) {
+    w.correct++;
+    if (!item.practice) {
+      w.box = Math.min(w.box + 1, MAX_BOX);
+      w.due = today + INTERVALS[w.box] * DAY;
+    }
+  } else {
+    w.wrong++;
+    w.box = 1;
+    w.due = today + INTERVALS[1] * DAY;   // 내일 다시
+  }
+  await DB.put(w);
+}
+
+const PRAISE = ['Great!', 'Good job!', 'Awesome!', 'Super!', 'Wonderful!', 'Yay!'];
+
+async function choose(btn, opt) {
+  if (quiz.locked) return;
+  const item = quiz.items[quiz.i];
+  const w = item.w;
+  const fb = $('#feedback');
+
+  if (opt.id === w.id) {
+    quiz.locked = true;
+    btn.classList.add('right');
+    $$('.opt').forEach((b) => { if (b !== btn) b.classList.add('dim'); });
+    sfx.right();
+    // 정답을 맞히면 그림이 짠 하고 나타난다
+    const pic = $('#q-pic');
+    pic.innerHTML = wordPic(w);
+    pic.classList.add('shown');
+    const first = item.tries === 0;
+    if (first) {
+      quiz.stars++;
+      LS.set('stars', getStars() + 1);
+      $('#q-stars').textContent = quiz.stars;
+      flyStar(btn);
+    }
+    const praise = first ? pick(PRAISE) : '맞았어요!';
+    fb.innerHTML = `<span class="praise">${praise}</span> ${esc(w.word)} = ${esc(w.meaning)}`;
+    record(item, first);
+    const id = screenId;
+    await sleep(500);
+    if (id !== screenId) return;
+    await speak(w.word, 0.8);
+    await sleep(1300);   // 나타난 그림을 볼 시간
+    if (id !== screenId) return;
+    quiz.i++;
+    quiz.locked = false;
+    renderQuestion();
+  } else {
+    item.tries++;
+    btn.classList.add('wrong');
+    btn.disabled = true;
+    sfx.wrong();
+    fb.textContent = '다시 읽고 골라 볼까요? 🔊';
+    // 틀린 단어는 이번 퀴즈 끝에 한 번 더
+    if (item.tries === 1 && !item.retry) quiz.items.push({ w, practice: true, retry: true, tries: 0 });
+    later(600, () => speak(w.word, 0.7));
+  }
+}
+
+function flyStar(fromEl) {
+  const r = fromEl.getBoundingClientRect();
+  const to = $('#q-stars').getBoundingClientRect();
+  const s = document.createElement('div');
+  s.className = 'fly-star';
+  s.textContent = '⭐';
+  s.style.left = r.left + r.width / 2 + 'px';
+  s.style.top = r.top + r.height / 2 + 'px';
+  document.body.appendChild(s);
+  requestAnimationFrame(() => {
+    s.style.transform = `translate(${to.left - r.left - r.width / 2}px, ${to.top - r.top - r.height / 2}px) scale(.6)`;
+    s.style.opacity = '0.3';
+  });
+  setTimeout(() => s.remove(), 900);
+}
+
+function renderDone() {
+  const total = quiz.items.filter((q) => !q.retry).length;
+  const after = stickerCount();
+  const newStickers = STICKERS.slice(quiz.stickersBefore, after);
+  const toNext = STARS_PER_STICKER - (getStars() % STARS_PER_STICKER);
+  const title = quiz.stars >= total ? '전부 맞혔어요! 최고! 🏆' : quiz.stars >= total / 2 ? '참 잘했어요! 👏' : '끝까지 했어요! 멋져요! 💪';
+
+  setScreen(`
+    <div class="done pop">
+      <div class="done-emoji">🎉</div>
+      <h1>${title}</h1>
+      <div class="earned">${'⭐'.repeat(quiz.stars) || '🌱'}</div>
+      <p>별 <b>${quiz.stars}개</b>를 모았어요!</p>
+      ${newStickers.length ? `
+        <div class="new-sticker">
+          <p>새 스티커를 받았어요!</p>
+          <div class="big-sticker">${newStickers.join(' ')}</div>
+        </div>` : after < STICKERS.length ? `<p class="hint">다음 스티커까지 ⭐ ${toNext}개!</p>` : ''}
+      <div class="done-buttons">
+        <button class="go-btn" id="again">한 번 더! 🔁</button>
+        <button class="go-btn alt" id="home">처음으로 🏠</button>
+      </div>
+    </div>
+  `, 'done');
+  confetti();
+  sfx.fanfare();
+  $('#again').onclick = () => { sfx.tap(); startQuiz(); };
+  $('#home').onclick = () => { sfx.tap(); renderHome(); };
+}
+
+function confetti() {
+  const colors = ['#FF7A6B', '#FFC93C', '#4CCB98', '#4FB3F0', '#A98BEA'];
+  const box = document.createElement('div');
+  box.className = 'confetti';
+  box.innerHTML = Array.from({ length: 60 }, () =>
+    `<i style="left:${Math.random() * 100}%;background:${pick(colors)};animation-delay:${Math.random() * 0.8}s;animation-duration:${2 + Math.random() * 1.5}s;transform:rotate(${Math.random() * 360}deg)"></i>`).join('');
+  kid.appendChild(box);
+  setTimeout(() => box.remove(), 4500);
+}
+
+/* ───── 부모 잠금 (비밀번호 4자리) ───── */
+
+const PIN_LEN = 4;
+
+// mode: enter(비밀번호 입력) · create(새로 만들기) · confirm(한 번 더) · forgot(잊었을 때 어려운 곱셈으로 다시 만들기)
+function renderGate(mode = LS.get('pin') ? 'enter' : 'create', firstPin = '', msg = '') {
+  const forgot = mode === 'forgot';
+  const a = 12 + Math.floor(Math.random() * 17);
+  const b = 6 + Math.floor(Math.random() * 4);
+  const TEXT = {
+    enter: ['🔒 부모님 확인', '부모 비밀번호 4자리를 눌러 주세요.'],
+    create: ['🔑 비밀번호 만들기', '아이가 모르는 숫자 4자리를 정해 주세요.<br>부모 메뉴에 들어갈 때 써요.'],
+    confirm: ['🔑 한 번 더', '확인을 위해 같은 번호를 한 번 더 눌러 주세요.'],
+    forgot: ['🔑 비밀번호 다시 만들기', '곱셈의 답을 맞히면 비밀번호를 새로 만들 수 있어요.'],
+  };
+  let typed = '';
+  let misses = 0;
+
+  setScreen(`
+    <header class="topbar">${backBtn}<h2>${TEXT[mode][0]}</h2><span></span></header>
+    <div class="gate">
+      <p>${TEXT[mode][1]}</p>
+      ${forgot
+        ? `<div class="gate-q" id="g-box">${a} × ${b} = <span id="g-ans" class="g-ans">?</span></div>`
+        : `<div class="pin-dots" id="g-box">${'<i></i>'.repeat(PIN_LEN)}</div>`}
+      <div class="keypad">
+        ${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => `<button data-n="${n}">${n}</button>`).join('')}
+        <button data-n="del" aria-label="지우기">⌫</button>
+        <button data-n="0">0</button>
+        ${forgot ? '<button data-n="ok" class="ok">확인</button>' : '<span></span>'}
+      </div>
+      <p id="g-msg" class="g-msg">${msg || '&nbsp;'}</p>
+      ${mode === 'enter' ? '<button class="forgot" id="g-forgot">비밀번호를 잊었어요</button>' : ''}
+    </div>
+  `, 'gate');
+
+  $('#back').onclick = renderHome;
+  if ($('#g-forgot')) $('#g-forgot').onclick = () => renderGate('forgot');
+
+  const draw = () => {
+    if (forgot) $('#g-ans').textContent = typed || '?';
+    else $$('#g-box i').forEach((d, i) => d.classList.toggle('on', i < typed.length));
+  };
+  const fail = (text) => {
+    typed = '';
+    draw();
+    $('#g-msg').textContent = text;
+    const box = $('#g-box');
+    box.classList.remove('shake');
+    void box.offsetWidth;
+    box.classList.add('shake');
+    sfx.wrong();
+  };
+
+  const submit = () => {
+    if (forgot) {
+      if (Number(typed) === a * b) return renderGate('create', '', '이제 새 비밀번호를 정해 주세요.');
+      if (++misses >= 3) return renderHome();
+      return fail('답이 틀렸어요.');
+    }
+    if (mode === 'enter') {
+      if (typed === LS.get('pin')) return openParent();
+      if (++misses >= 5) return renderHome();
+      return fail('비밀번호가 틀렸어요.');
+    }
+    if (mode === 'create') return renderGate('confirm', typed);
+    if (typed === firstPin) {   // confirm
+      LS.set('pin', typed);
+      return openParent();
+    }
+    return renderGate('create', '', '두 번 누른 번호가 달라요. 다시 정해 주세요.');
+  };
+
+  let busy = false;
+  $('.keypad').onclick = (e) => {
+    const k = e.target.closest('button')?.dataset.n;
+    if (!k || busy) return;
+    sfx.tap();
+    if (k === 'ok') return submit();
+    if (k === 'del') typed = typed.slice(0, -1);
+    else if (typed.length < (forgot ? 3 : PIN_LEN)) typed += k;
+    draw();
+    if (!forgot && typed.length === PIN_LEN) {
+      busy = true;   // 마지막 점이 찍힌 걸 잠깐 보여 준 뒤 확인
+      setTimeout(() => { busy = false; submit(); }, 180);
+    }
+  };
+}
+
+// 부모 메뉴 설정 탭에서 비밀번호 바꾸기
+function changePin() {
+  $('#parent').hidden = true;
+  kid.hidden = false;
+  renderGate('create');
+}
+
+/* ───────────── 부모 화면 ───────────── */
+
+function openParent() {
+  kid.hidden = true;
+  kid.innerHTML = '';
+  $('#parent').hidden = false;
+  showTab('add');
+}
+
+$('#p-exit').onclick = () => {
+  $('#parent').hidden = true;
+  kid.hidden = false;
+  closeReview();
+  setStatus('');
+  renderHome();
+};
+
+function showTab(tab) {
+  $$('.p-tab').forEach((t) => { t.hidden = t.id !== 'tab-' + tab; });
+  $$('.p-tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  window.scrollTo(0, 0);
+  if (tab === 'list') renderList();
+  if (tab === 'settings') renderSettings();
+}
+$$('.p-tabs button').forEach((b) => { b.onclick = () => showTab(b.dataset.tab); });
+
+/* ───── Gemini ───── */
+
+const API = 'https://generativelanguage.googleapis.com/v1beta';
+const MODEL_LIST_TTL = 7 * DAY;
+const FALLBACK_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+
+const WORD_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    words: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          word: { type: 'STRING', description: '영어 단어 (기본형, 소문자. 고유명사만 대문자)' },
+          emoji: { type: 'STRING', description: '단어를 가장 잘 보여 주는 이모지 정확히 1개' },
+          meaning: { type: 'STRING', description: '6살 아이가 알아듣는 쉬운 한국어 뜻. 1개, 많아야 2개' },
+          exampleEn: { type: 'STRING', description: '아이가 쓰는 아주 쉽고 짧은 영어 문장 (3~7단어)' },
+          exampleKo: { type: 'STRING', description: '예문의 쉬운 한국어 번역' },
+        },
+        required: ['word', 'emoji', 'meaning', 'exampleEn', 'exampleKo'],
+      },
+    },
+  },
+  required: ['words'],
+};
+
+const PROMPT_COMMON =
+  '6살 아이가 처음 배우는 영어 단어장입니다. 각 단어마다 단어를 가장 잘 보여 주는 이모지 1개(추상적인 단어도 가장 가까운 느낌의 이모지), ' +
+  '아이가 바로 알아듣는 쉬운 한국어 뜻(짧게 1개, 꼭 필요하면 2개), 아이가 실제로 말할 만한 아주 쉽고 짧은 영어 예문 1개(3~7단어), ' +
+  '그 예문의 쉬운 한국어 번역을 작성해 주세요. 어려운 단어나 어른 말투는 쓰지 마세요.';
+
+const PROMPT_PHOTO =
+  '이 사진은 아이의 영어 교재, 그림 단어 카드, 또는 손으로 쓴 단어 목록입니다. 사진에 있는 영어 단어를 빠짐없이 모두 찾아 주세요. ' +
+  '손글씨가 흐리면 가장 그럴듯한 실제 영어 단어로 바로잡고, 사진에 한글 뜻이 있으면 그 뜻을 우선 반영하세요. ' +
+  '영어 단어가 하나도 없으면 빈 배열을 돌려주세요. ' + PROMPT_COMMON;
+
+const promptText = (words) =>
+  '다음 영어 단어들에 대해 작성해 주세요. 철자가 틀린 것은 올바른 철자로 고쳐 주세요.\n' +
+  words.map((w) => '- ' + w).join('\n') + '\n' + PROMPT_COMMON;
+
+function apiKey() {
+  const key = LS.get('apiKey');
+  if (!key) throw new Error('설정 탭에서 Gemini API 키를 먼저 넣어 주세요. (기본 단어 세트는 키 없이도 돼요)');
+  return key;
+}
+
+async function detectModels(key) {
+  const res = await fetch(`${API}/models?pageSize=1000`, { headers: { 'x-goog-api-key': key } });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error?.message || `연결 실패 (${res.status})`);
+  }
+  const { models = [] } = await res.json();
+  const candidates = models
+    .filter((m) => m.supportedGenerationMethods?.includes('generateContent'))
+    .map((m) => m.name.replace(/^models\//, ''))
+    .filter((n) => /^gemini-[\d.]+-flash/.test(n) && !/tts|image|audio|live|thinking|exp/.test(n));
+  const version = (n) => parseFloat(n.match(/^gemini-([\d.]+)/)[1]);
+  const rank = (n) => version(n) * 10 - (/lite/.test(n) ? 100 : 0) - (/preview/.test(n) ? 6 : 0) - (/\d{3,}$/.test(n) ? 1 : 0);
+  candidates.sort((a, b) => rank(b) - rank(a));
+  const list = candidates.length ? candidates.slice(0, 6) : FALLBACK_MODELS;
+  LS.set('models', JSON.stringify({ at: Date.now(), list }));
+  return list;
+}
+
+async function modelOrder(key) {
+  let cached = null;
+  try { cached = JSON.parse(LS.get('models')); } catch { /* 새로 조회 */ }
+  let list = cached && Date.now() - cached.at < MODEL_LIST_TTL ? cached.list : null;
+  if (!list) list = await detectModels(key).catch(() => FALLBACK_MODELS);
+  const recent = Date.now() - Number(LS.get('modelAt') || 0) < 60 * 60 * 1000;
+  const first = recent ? LS.get('model') : null;
+  return [...new Set([first, ...list].filter(Boolean))];
+}
+
+function callModel(key, model, parts) {
+  return fetch(`${API}/models/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: { responseMimeType: 'application/json', responseSchema: WORD_SCHEMA, temperature: 0.3 },
+    }),
+  });
+}
+
+async function askGemini(parts, onRetry = () => {}) {
+  const key = apiKey();
+  const models = await modelOrder(key);
+  let last = null;
+  for (const [i, model] of models.entries()) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (i || attempt) onRetry(`서버가 붐벼서 다시 시도하는 중… (${i + 1}/${models.length})`);
+      let res;
+      try {
+        res = await callModel(key, model, parts);
+      } catch {
+        throw new Error('인터넷 연결을 확인해 주세요.');
+      }
+      if (res.ok) {
+        const data = await res.json();
+        const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+        if (!text) { last = { status: 0, msg: 'AI 응답이 비어 있어요.' }; break; }
+        LS.set('model', model);
+        LS.set('modelAt', Date.now());
+        const parsed = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/g, ''));
+        return (parsed.words || []).filter((w) => w.word && w.word.trim());
+      }
+      const err = await res.json().catch(() => ({}));
+      const msg = err.error?.message || '';
+      if (res.status === 400 && /API key/i.test(msg)) throw new Error('API 키가 올바르지 않아요. 설정에서 확인해 주세요.');
+      last = { status: res.status, msg };
+      if ((res.status === 503 || res.status === 500) && attempt === 0) { await sleep(2500); continue; }
+      break;
+    }
+  }
+  if (last?.status === 429) throw new Error('무료 사용량 한도에 걸렸어요. 1~2분 뒤(하루 한도라면 내일) 다시 시도해 주세요.');
+  if (last?.status === 503 || last?.status === 500) throw new Error('지금 구글 서버가 붐벼요. 1~2분 뒤 다시 시도해 주세요.');
+  throw new Error(last?.msg || '요청에 실패했어요. 다시 시도해 주세요.');
+}
+
+async function imageToBase64(file, maxSide = 1600) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.85).split(',')[1];
+}
+
+/* ───── 단어 넣기 ───── */
+
+let reviewItems = [];
+let reviewEditing = false;
+
+function setStatus(msg, isError = false) {
+  const el = $('#add-status');
+  el.hidden = !msg;
+  el.textContent = msg || '';
+  el.classList.toggle('error', isError);
+}
+
+$('#packs').innerHTML = PACKS.map((p, i) =>
+  `<button class="pack" data-p="${i}"><span>${p.icon}</span>${p.name}<small>${p.words.length}개</small></button>`).join('');
+$('#packs').onclick = (e) => {
+  const b = e.target.closest('[data-p]');
+  if (!b) return;
+  const pack = PACKS[Number(b.dataset.p)];
+  setStatus('');
+  openReview(pack.words.map(([word, emoji, meaning, exampleEn, exampleKo]) => ({ word, emoji, meaning, exampleEn, exampleKo })));
+};
+
+async function handlePhoto(file) {
+  if (!file) return;
+  const preview = $('#photo-preview');
+  preview.src = URL.createObjectURL(file);
+  preview.hidden = false;
+  closeReview();
+  setStatus('사진에서 단어를 찾는 중… (10~30초)');
+  try {
+    const data = await imageToBase64(file);
+    const words = await askGemini([{ inlineData: { mimeType: 'image/jpeg', data } }, { text: PROMPT_PHOTO }], (m) => setStatus(m));
+    if (!words.length) return setStatus('사진에서 영어 단어를 찾지 못했어요. 더 밝고 가까이 찍어 보세요.', true);
+    setStatus('');
+    openReview(words);
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+$('#photo-camera').addEventListener('change', (e) => { handlePhoto(e.target.files[0]); e.target.value = ''; });
+$('#photo-gallery').addEventListener('change', (e) => { handlePhoto(e.target.files[0]); e.target.value = ''; });
+
+const typedWords = () => [...new Set($('#word-input').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean))];
+
+$('#btn-ai').addEventListener('click', async () => {
+  const words = typedWords();
+  if (!words.length) return setStatus('단어를 입력해 주세요.', true);
+  closeReview();
+  setStatus('그림·뜻·예문을 만드는 중…');
+  $('#btn-ai').disabled = true;
+  try {
+    const result = await askGemini([{ text: promptText(words) }], (m) => setStatus(m));
+    setStatus('');
+    openReview(result);
+  } catch (err) {
+    setStatus(err.message, true);
+  } finally {
+    $('#btn-ai').disabled = false;
+  }
+});
+
+$('#btn-manual').addEventListener('click', () => {
+  const words = typedWords();
+  if (!words.length) return setStatus('단어를 입력해 주세요.', true);
+  setStatus('');
+  openReview(words.map((word) => ({ word, emoji: '', meaning: '', exampleEn: '', exampleKo: '' })));
+});
+
+async function openReview(items, { editing = false } = {}) {
+  reviewEditing = editing;
+  const existing = new Map((await DB.all()).map((w) => [norm(w.word), w]));
+  reviewItems = items.map((it) => {
+    const dup = editing ? null : existing.get(norm(it.word));
+    return {
+      word: it.word || '', emoji: firstEmoji(it.emoji), meaning: it.meaning || '',
+      exampleEn: it.exampleEn || '', exampleKo: it.exampleKo || '',
+      id: editing ? it.id : dup?.id, dup: !!dup, checked: !dup,
+    };
+  });
+  renderReview();
+  $('#review').hidden = false;
+  $('#review').scrollIntoView({ behavior: 'smooth' });
+}
+
+function closeReview() {
+  reviewItems = [];
+  $('#review').hidden = true;
+  $('#review-list').innerHTML = '';
+}
+
+function renderReview() {
+  $('#review-list').innerHTML = reviewItems.map((it, i) => `
+    <div class="panel review-card ${it.checked ? '' : 'off'}" data-i="${i}">
+      <div class="top">
+        ${reviewEditing ? '' : `<input type="checkbox" data-f="checked" ${it.checked ? 'checked' : ''} aria-label="저장">`}
+        <input type="text" class="emoji-input" data-f="emoji" value="${esc(it.emoji)}" placeholder="🙂" aria-label="그림">
+        <input type="text" data-f="word" value="${esc(it.word)}" placeholder="영어 단어" autocapitalize="off">
+        <input type="text" data-f="meaning" value="${esc(it.meaning)}" placeholder="뜻">
+      </div>
+      ${it.dup ? '<span class="badge bad">이미 있는 단어 · 체크하면 내용을 덮어써요 (학습 기록은 유지)</span>' : ''}
+      <input type="text" data-f="exampleEn" value="${esc(it.exampleEn)}" placeholder="쉬운 영어 예문" autocapitalize="off">
+      <input type="text" data-f="exampleKo" value="${esc(it.exampleKo)}" placeholder="예문 해석">
+    </div>`).join('');
+  $('#btn-review-save').textContent = reviewEditing ? '수정 저장' : '선택한 단어 저장';
+}
+
+$('#review-list').addEventListener('input', (e) => {
+  const card = e.target.closest('[data-i]');
+  const f = e.target.dataset.f;
+  if (!card || !f) return;
+  const it = reviewItems[Number(card.dataset.i)];
+  if (f === 'checked') {
+    it.checked = e.target.checked;
+    card.classList.toggle('off', !it.checked);
+  } else {
+    it[f] = e.target.value;
+  }
+});
+
+$('#btn-review-cancel').addEventListener('click', () => {
+  const wasEditing = reviewEditing;
+  closeReview();
+  if (wasEditing) showTab('list');
+});
+
+$('#btn-review-save').addEventListener('click', async () => {
+  const chosen = reviewItems.filter((it) => (reviewEditing || it.checked) && it.word.trim());
+  if (!chosen.length) return setStatus('저장할 단어가 없어요.', true);
+  const existing = new Map((await DB.all()).map((w) => [w.id, w]));
+  const records = chosen.map((it) => {
+    const content = {
+      word: it.word.trim(), emoji: firstEmoji(it.emoji), meaning: it.meaning.trim(),
+      exampleEn: it.exampleEn.trim(), exampleKo: it.exampleKo.trim(),
+    };
+    const old = it.id != null && existing.get(it.id);
+    return old ? { ...old, ...content } : newWord(content);
+  });
+  await DB.putMany(records);
+  const wasEditing = reviewEditing;
+  closeReview();
+  if (wasEditing) return showTab('list');
+  $('#word-input').value = '';
+  $('#photo-preview').hidden = true;
+  setStatus(`✅ ${records.length}개 저장했어요.`);
+  window.scrollTo(0, 0);
+});
+
+/* ───── 단어 목록 ───── */
+
+async function renderList() {
+  const words = await DB.all();
+  const q = norm($('#search').value);
+  const list = (q ? words.filter((w) => norm(w.word).includes(q) || w.meaning.includes(q)) : words)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  $('#list-count').textContent = q ? `${list.length}개 찾음 (전체 ${words.length}개)` : `전체 ${words.length}개`;
+  $('#word-list').innerHTML = list.map((w) => `
+    <li data-id="${w.id}">
+      <span class="l-pic">${esc(w.emoji || '·')}</span>
+      <span class="l-word"><b>${esc(w.word)}</b> <span class="muted">${esc(w.meaning)}</span>
+        <small>${w.box}단계 · 맞힘 ${w.correct} · 틀림 ${w.wrong}</small></span>
+      <button class="btn-icon" data-act="speak" aria-label="듣기">🔊</button>
+      <button class="btn-icon" data-act="edit" aria-label="수정">✏️</button>
+      <button class="btn-icon" data-act="delete" aria-label="삭제">🗑️</button>
+    </li>`).join('') || '<p class="muted center">단어가 없어요.</p>';
+}
+
+$('#search').addEventListener('input', renderList);
+
+$('#word-list').addEventListener('click', async (e) => {
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  const li = e.target.closest('li');
+  if (!act || !li) return;
+  const id = Number(li.dataset.id);
+  const w = (await DB.all()).find((x) => x.id === id);
+  if (!w) return;
+  if (act === 'speak') return speak(w.word);
+  if (act === 'delete') {
+    if (confirm(`'${w.word}'을(를) 삭제할까요?`)) { await DB.remove(id); renderList(); }
+    return;
+  }
+  if (act === 'edit') {
+    showTab('add');
+    openReview([w], { editing: true });
+  }
+});
+
+/* ───── 설정 ───── */
+
+async function renderSettings() {
+  $('#kid-name').value = LS.get('name') || '';
+  $('#api-key').value = LS.get('apiKey') || '';
+  const words = await DB.all();
+  const mastered = words.filter((w) => w.box === MAX_BOX).length;
+  const weak = words.filter((w) => w.box === 1 && w.wrong > 0).length;
+  const due = words.filter((w) => w.due <= Date.now()).length;
+  $('#stats').innerHTML =
+    `단어 <b>${words.length}</b>개 · 오늘 복습 <b>${due}</b>개 · 다 외운 단어 <b>${mastered}</b>개 · 요즘 틀린 단어 <b>${weak}</b>개<br>` +
+    `모은 별 <b>${getStars()}</b>개 · 스티커 <b>${stickerCount()}</b> / ${STICKERS.length}장`;
+}
+
+$('#btn-name-save').addEventListener('click', () => {
+  const name = $('#kid-name').value.trim();
+  if (name) LS.set('name', name); else LS.del('name');
+  $('#btn-name-save').textContent = '저장됨 ✓';
+  setTimeout(() => { $('#btn-name-save').textContent = '저장'; }, 1500);
+});
+
+$('#btn-pin').addEventListener('click', changePin);
+
+$('#btn-key-toggle').addEventListener('click', () => {
+  const input = $('#api-key');
+  input.type = input.type === 'password' ? 'text' : 'password';
+  $('#btn-key-toggle').textContent = input.type === 'password' ? '보기' : '숨기기';
+});
+
+$('#btn-key-save').addEventListener('click', async () => {
+  const key = $('#api-key').value.trim();
+  const status = $('#key-status');
+  if (!key) { status.textContent = '키를 입력해 주세요.'; return; }
+  status.textContent = '연결 확인 중…';
+  try {
+    const list = await detectModels(key);
+    LS.set('apiKey', key);
+    LS.set('model', list[0]);
+    status.textContent = `✅ 연결됐어요. 사용 모델: ${list[0]}`;
+  } catch (err) {
+    status.textContent = '❌ ' + err.message;
+  }
+});
+
+$('#btn-export').addEventListener('click', async () => {
+  const words = await DB.all();
+  const data = { app: 'wordbook-kids', version: 1, exportedAt: new Date().toISOString(), name: LS.get('name') || '', stars: getStars(), words };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `아이단어장백업_${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+$('#import-file').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const incoming = Array.isArray(data) ? data : data.words;
+    if (!Array.isArray(incoming)) throw new Error('형식이 맞지 않아요');
+    const have = new Set((await DB.all()).map((w) => norm(w.word)));
+    const fresh = incoming
+      .filter((w) => w.word && !have.has(norm(w.word)))
+      .map(({ id, pos, ...w }) => ({ ...newWord(w), ...w, emoji: firstEmoji(w.emoji) }));
+    await DB.putMany(fresh);
+    if (data.app === 'wordbook-kids' && Number(data.stars) > getStars()) LS.set('stars', Number(data.stars));
+    if (data.name && !LS.get('name')) LS.set('name', data.name);
+    alert(`${fresh.length}개를 불러왔어요. (이미 있는 단어 ${incoming.length - fresh.length}개는 건너뜀)`);
+    renderSettings();
+  } catch (err) {
+    alert('백업 파일을 읽지 못했어요: ' + err.message);
+  }
+});
+
+$('#btn-wipe').addEventListener('click', async () => {
+  if (!confirm('정말 모든 단어를 삭제할까요? 되돌릴 수 없어요. (별·스티커는 남아요)')) return;
+  if (!confirm('마지막 확인: 백업은 해 두셨나요? 삭제합니다.')) return;
+  await DB.clear();
+  renderSettings();
+});
+
+/* ───────────── 시작 ───────────── */
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+navigator.storage?.persist?.();
+renderHome();
