@@ -546,3 +546,40 @@ button { font: inherit; color: inherit; cursor: pointer; touch-action: manipulat
   border: 2px solid var(--line); background: var(--card); color: inherit;
 }
 #stats b { color: var(--sky-d); }
+
+/* ───── 레벨 · 진화 모습 ───── */
+.level-box { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; display: inline-flex; flex-direction: column; align-items: center; gap: 6px; }
+.creature {
+  position: relative; width: clamp(130px, 22vw, 180px); aspect-ratio: 1; border-radius: 50%;
+  background: radial-gradient(circle at 50% 40%, #fff 0%, var(--bg) 70%);
+  border: 4px solid #fff; box-shadow: 0 6px 0 var(--line), 0 10px 24px rgba(0,0,0,.06);
+  display: grid; place-items: center; margin: 0 auto;
+}
+.creature.mascot { animation: bob 2.6s ease-in-out infinite; font-size: 1rem; }
+.creature.mascot.wiggle { animation: wiggle .6s; }
+.cr-emoji { font-size: calc(clamp(130px, 22vw, 180px) * .58 * var(--s)); line-height: 1; }
+.cr-img { width: 82%; height: 82%; object-fit: contain; }
+.cr-acc { position: absolute; right: 2%; top: 2%; font-size: clamp(2rem, 5vw, 2.8rem); transform: rotate(12deg); }
+.cr-spark { position: absolute; left: 50%; bottom: -6px; transform: translateX(-50%); font-size: 1.4rem; white-space: nowrap; letter-spacing: 2px; }
+.lv-tag { font-size: clamp(1.6rem, 4vw, 2.1rem); color: var(--coral-d); background: var(--card); border: 3px solid var(--line); border-radius: 999px; padding: 2px 18px; }
+.lv-tag small { font-size: .7em; color: var(--muted); }
+.meter.lv { height: 12px; margin-top: 6px; }
+.meter.lv > div { background: var(--grape, #A98BEA); }
+.level-up {
+  background: #FFF8DC; border: 3px dashed var(--sun); border-radius: 24px;
+  padding: 14px 18px; margin: 14px auto; max-width: 460px;
+}
+.level-up .lu-title { font-size: clamp(1.8rem, 4.5vw, 2.4rem); color: var(--coral-d); margin: 0 0 10px; }
+.level-up .creature { animation: spinpop .9s cubic-bezier(.2, 1.5, .4, 1); }
+.level-up p { font-size: 1.3rem; margin: 10px 0 0; }
+.level-up b { color: var(--coral-d); font-weight: 400; }
+
+/* ───── 퀴즈: 단계·틀린 횟수 ───── */
+.q-stat { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; margin: 10px 0 2px; font-size: clamp(1.05rem, 2.6vw, 1.3rem); }
+.q-stat > span { background: var(--card); border: 2px solid var(--line); border-radius: 999px; padding: 3px 14px; display: inline-flex; align-items: center; gap: 8px; }
+.q-box { color: var(--sky-d); }
+.q-box .dots { display: inline-flex; gap: 4px; }
+.q-box .dots i { width: 12px; height: 12px; border-radius: 50%; background: var(--line); }
+.q-box .dots i.on { background: var(--sky); }
+.q-wrong { color: var(--coral-d); }
+.q-wrong.zero { color: var(--muted); }

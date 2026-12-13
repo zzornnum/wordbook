@@ -45,7 +45,61 @@ const LS = {
   del: (k) => localStorage.removeItem('kids.' + k),
 };
 const getStars = () => Number(LS.get('stars') || 0);
-const stickerCount = (stars = getStars()) => Math.min(STICKERS.length, Math.floor(stars / STARS_PER_STICKER));
+// 별 100개 = 스티커 1장. 스티커 50장(한 판)을 다 모으면 레벨이 1 오르고 스티커북은 0장부터 다시.
+const MAX_LEVEL = 100;
+const totalStickers = (stars = getStars()) => Math.floor(stars / STARS_PER_STICKER);
+const levelOf = (total = totalStickers()) => Math.min(MAX_LEVEL, 1 + Math.floor(total / STICKERS.length));
+// 지금 레벨에서 모은 스티커 수 (마지막 레벨에서는 50장에서 멈춤)
+const stickerCount = (stars = getStars()) => {
+  const total = totalStickers(stars);
+  return levelOf(total) === MAX_LEVEL ? Math.min(STICKERS.length, total - (MAX_LEVEL - 1) * STICKERS.length) : total % STICKERS.length;
+};
+
+// 레벨별 모습: 단세포 → … → 사람 → 로봇. 단계마다 5레벨씩, 같은 단계 안에서는 점점 커지고 반짝임이 늘어난다.
+const EVOLUTION = [
+  { e: '🦠', name: '단세포', bg: '#E6F7F1' },
+  { e: '🪼', name: '해파리', bg: '#E7F1FF' },
+  { e: '🪱', name: '꿈틀 벌레', bg: '#FBEDE6' },
+  { e: '🐚', name: '조개', bg: '#FFF1E3' },
+  { e: '🦐', name: '새우', bg: '#FFE9E4' },
+  { e: '🐟', name: '물고기', bg: '#E2F2FF' },
+  { e: '🐸', name: '개구리', bg: '#E6F8E2' },
+  { e: '🦎', name: '도마뱀', bg: '#EEF8DF' },
+  { e: '🦖', name: '공룡', bg: '#E3F5E5' },
+  { e: '🐿️', name: '다람쥐', bg: '#F7ECE0' },
+  { e: '🐒', name: '원숭이', bg: '#F5EBDD' },
+  { e: '🦍', name: '고릴라', bg: '#ECE8F2' },
+  { e: '👶', name: '아기', bg: '#FFEFF4' },
+  { e: '🧒', name: '어린이', bg: '#FFF4D9' },
+  { e: '🧑', name: '어른', bg: '#FFF0E0' },
+  { e: '🧑‍🔬', name: '과학자', bg: '#E8F1FF' },
+  { e: '🦾', name: '사이보그', bg: '#E9EEF3' },
+  { e: '🤖', name: '로봇', bg: '#E4EEF6' },
+  { e: '🤖', name: '우주 로봇', bg: '#E5E3FA', acc: '🚀' },
+  { e: '🤖', name: '전설의 로봇', bg: '#FFF3C4', acc: '👑' },
+];
+const LEVELS_PER_STAGE = MAX_LEVEL / EVOLUTION.length;   // 5
+const stageOf = (level) => Math.min(EVOLUTION.length - 1, Math.floor((level - 1) / LEVELS_PER_STAGE));
+
+// kids/evolution/1.png ~ 100.png 를 넣으면 그 그림을 쓰고, 없으면 이모지로 보여 준다.
+const missingArt = new Set();
+function creatureHTML(level, cls = '') {
+  const st = EVOLUTION[stageOf(level)];
+  const step = (level - 1) % LEVELS_PER_STAGE;           // 0~4: 같은 단계 안에서 자라는 정도
+  const sparkles = ['', '✨', '✨⭐', '✨⭐✨', '🌟✨⭐✨'][step];
+  const emoji = `<span class="cr-emoji" style="--s:${0.7 + step * 0.07}">${st.e}</span>`;
+  const art = missingArt.has(level) ? emoji
+    : `<img class="cr-img" src="evolution/${level}.png" alt="" onerror="missingArt.add(${level});this.replaceWith(document.createRange().createContextualFragment(this.dataset.fb))" data-fb='${emoji.replace(/'/g, '&#39;')}'>`;
+  return `<div class="creature ${cls}" style="--bg:${st.bg}">
+    ${art}${st.acc ? `<span class="cr-acc">${st.acc}</span>` : ''}
+    ${sparkles ? `<span class="cr-spark">${sparkles}</span>` : ''}
+  </div>`;
+}
+const creatureName = (level) => EVOLUTION[stageOf(level)].name;
+// 받침 유무에 맞는 조사 (단세포가 / 공룡이, 단세포로 / 공룡으로 / 로봇으로)
+const lastJong = (w) => { const c = w.charCodeAt(w.length - 1) - 0xAC00; return c >= 0 && c < 11172 ? c % 28 : 0; };
+const iGa = (w) => w + (lastJong(w) ? '이' : '가');
+const euro = (w) => { const j = lastJong(w); return w + (j && j !== 8 ? '으로' : '로'); };
 
 /* ───────────── 저장소 (IndexedDB) ───────────── */
 
@@ -184,6 +238,7 @@ async function renderHome() {
   const due = words.filter((w) => w.due <= now).length;
   const stars = getStars();
   const got = stickerCount(stars);
+  const level = levelOf();
   const toNext = STARS_PER_STICKER - (stars % STARS_PER_STICKER);
 
   let sub;
@@ -198,7 +253,10 @@ async function renderHome() {
       <button class="parent-btn" id="go-parent">🔒 부모</button>
     </header>
     <section class="hello">
-      <div class="mascot" aria-hidden="true">🐻</div>
+      <button class="level-box" id="go-level" aria-label="레벨 ${level}">
+        ${creatureHTML(level, 'mascot')}
+        <span class="lv-tag">Lv.${level} <small>${creatureName(level)}</small></span>
+      </button>
       <h1>${esc(greeting(LS.get('name') || ''))}</h1>
       <p>${sub}</p>
     </section>
@@ -214,17 +272,23 @@ async function renderHome() {
         <span class="ico">${got ? STICKERS[got - 1] : '🎁'}</span><span class="lbl">스티커북</span>
       </button>
     </div>
-    ${got < STICKERS.length ? `
     <div class="next-sticker">
-      <span>다음 스티커까지 ⭐ ${toNext}개</span>
+      ${level < MAX_LEVEL ? `
+      <span>다음 스티커까지 ⭐ ${toNext}개 · 레벨 업까지 스티커 ${STICKERS.length - got}장</span>
       <div class="meter"><div style="width:${((STARS_PER_STICKER - toNext) / STARS_PER_STICKER) * 100}%"></div></div>
-    </div>` : ''}
+      <div class="meter lv"><div style="width:${(got / STICKERS.length) * 100}%"></div></div>` : '<span>👑 최고 레벨이에요! 정말 대단해요!</span>'}
+    </div>
   `, 'home');
 
   $('#go-parent').onclick = () => { sfx.tap(); renderGate(); };
   $('#go-quiz').onclick = () => { sfx.tap(); startQuiz(); };
   $('#go-cards').onclick = () => { sfx.tap(); renderCards(); };
   $('#go-stickers').onclick = () => { sfx.tap(); renderStickers(); };
+  $('#go-level').onclick = () => {
+    sfx.right();
+    const m = $('.mascot');
+    m.classList.remove('wiggle'); void m.offsetWidth; m.classList.add('wiggle');
+  };
 }
 
 const backBtn = '<button class="back-btn" id="back" aria-label="처음으로">🏠</button>';
@@ -304,8 +368,8 @@ function renderStickers() {
   const stars = getStars();
   const got = stickerCount(stars);
   setScreen(`
-    <header class="topbar">${backBtn}<h2>🎁 스티커북</h2><div class="star-pill">⭐ <b>${stars}</b></div></header>
-    <p class="hint">퀴즈에서 ⭐ ${STARS_PER_STICKER}개를 모으면 스티커가 1장 생겨요! (${got} / ${STICKERS.length})</p>
+    <header class="topbar">${backBtn}<h2>🎁 Lv.${levelOf()} 스티커북</h2><div class="star-pill">⭐ <b>${stars}</b></div></header>
+    <p class="hint">⭐ ${STARS_PER_STICKER}개마다 스티커 1장! ${STICKERS.length}장을 다 모으면 레벨 업! (${got} / ${STICKERS.length})</p>
     <div class="sticker-grid">
       ${STICKERS.map((s, i) => i < got
         ? `<div class="sticker got" style="--r:${(i * 37) % 17 - 8}deg">${s}</div>`
@@ -325,7 +389,7 @@ function renderStickers() {
 
 /* ───── 퀴즈 ───── */
 
-const quiz = { items: [], i: 0, pool: [], stars: 0, stickersBefore: 0, locked: false };
+const quiz = { items: [], i: 0, pool: [], stars: 0, totalBefore: 0, locked: false };
 
 // 많이 틀린 단어일수록 더 자주 뽑히도록 가중치
 const weight = (w) => 1 + (4 * w.wrong) / (w.correct + w.wrong + 1) + (w.box === 1 ? 1 : 0);
@@ -360,7 +424,7 @@ async function startQuiz() {
       ...main.map((w) => ({ w, practice: false, retry: false, tries: 0 })),
       ...extra.map((w) => ({ w, practice: true, retry: false, tries: 0 })),
     ],
-    i: 0, pool: words, stars: 0, stickersBefore: stickerCount(), locked: false,
+    i: 0, pool: words, stars: 0, totalBefore: totalStickers(), locked: false,
   });
   renderQuestion();
 }
@@ -401,6 +465,7 @@ function renderQuestion() {
     <div class="ask read">
       <div class="reveal" id="q-pic" aria-hidden="true"><span class="q-mark">?</span></div>
       <button class="en-q" id="q-say">${esc(w.word)} <span class="spk">🔊</span></button>
+      ${wordStat(w)}
       <p>무슨 뜻일까요?</p>
     </div>
     <div class="options n${item.opts.length}">
@@ -417,6 +482,15 @@ function renderQuestion() {
     const b = e.target.closest('.opt');
     if (b && !b.disabled) choose(b, item.opts[Number(b.dataset.k)]);
   };
+}
+
+// 문제를 푸는 동안 보여 주는 이 단어의 단계(1~5)와 틀린 횟수
+function wordStat(w) {
+  const dots = Array.from({ length: MAX_BOX }, (_, i) => `<i class="${i < w.box ? 'on' : ''}"></i>`).join('');
+  return `<div class="q-stat">
+    <span class="q-box" aria-label="${w.box}단계"><span class="dots">${dots}</span> ${w.box}단계</span>
+    <span class="q-wrong ${w.wrong ? '' : 'zero'}">✗ 틀린 횟수 ${w.wrong}</span>
+  </div>`;
 }
 
 function renderIntro(item) {
@@ -528,8 +602,12 @@ function flyStar(fromEl) {
 
 function renderDone() {
   const total = quiz.items.filter((q) => !q.retry).length;
-  const after = stickerCount();
-  const newStickers = STICKERS.slice(quiz.stickersBefore, after);
+  const totalAfter = totalStickers();
+  const newStickers = [];
+  for (let t = quiz.totalBefore; t < totalAfter && newStickers.length < 6; t++) newStickers.push(STICKERS[t % STICKERS.length]);
+  const lvBefore = levelOf(quiz.totalBefore);
+  const lvAfter = levelOf(totalAfter);
+  const evolved = stageOf(lvAfter) !== stageOf(lvBefore);
   const toNext = STARS_PER_STICKER - (getStars() % STARS_PER_STICKER);
   const title = quiz.stars >= total ? '전부 맞혔어요! 최고! 🏆' : quiz.stars >= total / 2 ? '참 잘했어요! 👏' : '끝까지 했어요! 멋져요! 💪';
 
@@ -539,11 +617,16 @@ function renderDone() {
       <h1>${title}</h1>
       <div class="earned">${'⭐'.repeat(quiz.stars) || '🌱'}</div>
       <p>별 <b>${quiz.stars}개</b>를 모았어요!</p>
-      ${newStickers.length ? `
+      ${lvAfter > lvBefore ? `
+        <div class="level-up">
+          <p class="lu-title">🎊 레벨 업! Lv.${lvAfter} 🎊</p>
+          ${creatureHTML(lvAfter, 'lu-creature')}
+          <p>${evolved ? `<b>${euro(creatureName(lvAfter))}</b> 진화했어요!` : `<b>${iGa(creatureName(lvAfter))}</b> 더 자랐어요!`}<br>스티커북은 새로 시작해요.</p>
+        </div>` : newStickers.length ? `
         <div class="new-sticker">
           <p>새 스티커를 받았어요!</p>
           <div class="big-sticker">${newStickers.join(' ')}</div>
-        </div>` : after < STICKERS.length ? `<p class="hint">다음 스티커까지 ⭐ ${toNext}개!</p>` : ''}
+        </div>` : lvAfter < MAX_LEVEL ? `<p class="hint">다음 스티커까지 ⭐ ${toNext}개!</p>` : ''}
       <div class="done-buttons">
         <button class="go-btn" id="again">한 번 더! 🔁</button>
         <button class="go-btn alt" id="home">처음으로 🏠</button>
@@ -1031,7 +1114,7 @@ async function renderSettings() {
   const due = words.filter((w) => w.due <= Date.now()).length;
   $('#stats').innerHTML =
     `단어 <b>${words.length}</b>개 · 오늘 복습 <b>${due}</b>개 · 다 외운 단어 <b>${mastered}</b>개 · 요즘 틀린 단어 <b>${weak}</b>개<br>` +
-    `모은 별 <b>${getStars()}</b>개 · 스티커 <b>${stickerCount()}</b> / ${STICKERS.length}장`;
+    `레벨 <b>${levelOf()}</b> (${creatureName(levelOf())}) · 모은 별 <b>${getStars()}</b>개 · 이번 레벨 스티커 <b>${stickerCount()}</b> / ${STICKERS.length}장`;
 }
 
 $('#btn-name-save').addEventListener('click', () => {
